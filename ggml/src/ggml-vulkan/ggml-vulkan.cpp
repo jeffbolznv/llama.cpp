@@ -16122,6 +16122,22 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         }
         return true;
     };
+
+    // UNARY + MUL: the MUL that reads the UNARY at node j (-1: none or not a fusable UNARY); other_ready: its other input is weights or computed
+    auto const &find_unary_mul = [&](int j, bool & other_ready) -> int {
+        if (graph->nodes[j]->op != GGML_OP_UNARY || ggml_vk_unary_mul_op_index(ggml_get_unary_op(graph->nodes[j])) < 0) {
+            return -1;
+        }
+        for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
+            ggml_tensor * mul = graph->nodes[k];
+            if (mul->op == GGML_OP_MUL && (mul->src[0] == graph->nodes[j] || mul->src[1] == graph->nodes[j])) {
+                ggml_tensor * other = mul->src[0] == graph->nodes[j] ? mul->src[1] : mul->src[0];
+                other_ready = other->op == GGML_OP_NONE || used_node_set.find(other) != used_node_set.end();
+                return k;
+            }
+        }
+        return -1;
+    };
     while (first_unused < graph->n_nodes) {
         std::vector<int> current_set;
 
@@ -16270,6 +16286,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(hc_post_gate_pattern, j)) {
                 continue;
             }
+            // UNARY + MUL: the UNARY waits until the MUL's other input is computed, so the MUL can be pulled in with it (below)
+            bool mul_other_ready = false;
+            const int unary_mul_idx = find_unary_mul(j, mul_other_ready);
+            if (unary_mul_idx >= 0 && !mul_other_ready) {
+                continue;
+            }
             bool ok = true;
             for (int c = first_unused; c < j; ++c) {
                 if (!used[c] &&
@@ -16389,25 +16411,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     }
                 }
                 // UNARY + MUL: pull the consuming MUL forward
-                if (j > 0 &&
-                    graph->nodes[j]->op == GGML_OP_UNARY) {
-                    for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
-                        ggml_tensor * mul = graph->nodes[k];
-                        if (mul->op != GGML_OP_MUL || (mul->src[0] != graph->nodes[j] && mul->src[1] != graph->nodes[j])) {
-                            continue;
-                        }
-                        ggml_tensor * other = (mul->src[0] == graph->nodes[j]) ? mul->src[1] : mul->src[0];
-                        // the other src must either be weights or already processed
-                        if (!(other->op == GGML_OP_NONE || used_node_set.find(other) != used_node_set.end())) {
-                            continue;
-                        }
-                        if (!ggml_vk_can_fuse_unary_mul(graph, j, k)) {
-                            continue;
-                        }
-                        current_set.push_back(k);
-                        used[k] = true;
-                        break;
-                    }
+                if (unary_mul_idx >= 0 && ggml_vk_can_fuse_unary_mul(graph, j, unary_mul_idx)) {
+                    current_set.push_back(unary_mul_idx);
+                    used[unary_mul_idx] = true;
                 }
             }
         }

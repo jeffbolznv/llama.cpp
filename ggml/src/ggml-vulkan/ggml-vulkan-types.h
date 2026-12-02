@@ -278,6 +278,9 @@ static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_bias_edge
 // It is written once per descriptor set and never changes.
 #define IQ_GRID_BINDING MAX_PARAMETER_COUNT
 
+// The most expert slots of the mat-vec down projection and expert sum mode: one subgroup each.
+#define VK_MAT_VEC_SUM_MAX_SLOTS 16
+
 // bindings in the descriptor set layout shared by all pipelines
 #define NUM_DESCRIPTOR_BINDINGS (MAX_PARAMETER_COUNT + 1)
 
@@ -922,6 +925,11 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    // TEMP prototype: the gate+up+GLU mode of the generic mat-vec shader.
+    vk_pipeline pipeline_dequant_mul_mat_vec_glu_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_glu_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    // TEMP prototype: the down projection and expert sum mode, indexed by the number of expert slots.
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_sum_f32[GGML_TYPE_COUNT][VK_MAT_VEC_SUM_MAX_SLOTS + 1];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;

@@ -41,3 +41,25 @@ layout (binding = 4) readonly buffer Fuse1 {D_TYPE data_fuse1[];};
 layout (binding = 5) readonly buffer IDS {int data_ids[];};
 #endif
 
+#ifdef MAT_VEC_GLU
+// The up projection's weights, for the gate+up+GLU mode (binding 5 is unused without MUL_MAT_ID).
+layout (binding = 6) readonly buffer A1 {A_TYPE data_a_up[];};
+#if defined(A_TYPE_PACKED16)
+layout (binding = 6) readonly buffer A1_PACKED16 {A_TYPE_PACKED16 data_a_packed16_up[];};
+#endif
+#if defined(A_TYPE_PACKED32)
+layout (binding = 6) readonly buffer A1_PACKED32 {A_TYPE_PACKED32 data_a_packed32_up[];};
+#endif
+#if defined(A_TYPE_PACKED64)
+layout (binding = 6) readonly buffer A1_PACKED64 {A_TYPE_PACKED64 data_a_packed64_up[];};
+#endif
+// The experts' biases of the gate and the up projection (gpt-oss).
+layout (binding = 7) readonly buffer BiasGate {D_TYPE data_bias_gate[];};
+layout (binding = 8) readonly buffer BiasUp {D_TYPE data_bias_up[];};
+#endif
+
+#ifdef MAT_VEC_SUM
+// The experts' biases of the down projection (gpt-oss), for the expert sum mode.
+layout (binding = 6) readonly buffer BiasDown {D_TYPE data_bias_down[];};
+#endif
+

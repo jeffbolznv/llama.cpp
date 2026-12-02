@@ -843,6 +843,40 @@ void process_shaders() {
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_subgroup", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
 
+        // TEMP prototype: the gate+up+GLU mode of the mat-vec shaders, for every type but the ternary ones.
+        if (tname != "tq1_0" && tname != "tq2_0") {
+            for (const bool id : {false, true}) {
+                const std::string pre = id ? "mul_mat_vec_id_glu_" : "mul_mat_vec_glu_";
+                std::map<std::string, std::string> dict = merge_maps(base_dict, {{data_a_key, "1"}, {"MAT_VEC_GLU", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}});
+                if (id) {
+                    dict["MUL_MAT_ID"] = "1";
+                }
+                string_to_spv(pre + tname + "_f32_f32", shader, dict);
+                string_to_spv(pre + tname + "_f32_f32_subgroup", shader, merge_maps(dict, {{"USE_SUBGROUP_ADD", "1"}}));
+                string_to_spv(pre + tname + "_f32_f32_subgroup_no_shmem", shader, merge_maps(dict, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+#if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
+                if (tname == "mxfp4" || tname == "nvfp4") {
+                    dict["USE_OCP_FP4"] = "1";
+                    string_to_spv(pre + tname + "_f32_f32_ocp", shader, dict);
+                    string_to_spv(pre + tname + "_f32_f32_ocp_subgroup", shader, merge_maps(dict, {{"USE_SUBGROUP_ADD", "1"}}));
+                    string_to_spv(pre + tname + "_f32_f32_ocp_subgroup_no_shmem", shader, merge_maps(dict, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+                }
+#endif
+            }
+        }
+        // TEMP prototype: the down projection and expert sum mode of MUL_MAT_ID (one subgroup per expert slot, subgroup
+        // reduction only), for the same types.
+        if (tname != "tq1_0" && tname != "tq2_0") {
+            std::map<std::string, std::string> dict = merge_maps(base_dict, {{data_a_key, "1"}, {"MUL_MAT_ID", "1"}, {"MAT_VEC_SUM", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}});
+            string_to_spv("mul_mat_vec_id_sum_" + tname + "_f32_f32", shader, dict);
+#if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
+            if (tname == "mxfp4" || tname == "nvfp4") {
+                dict["USE_OCP_FP4"] = "1";
+                string_to_spv("mul_mat_vec_id_sum_" + tname + "_f32_f32_ocp", shader, dict);
+            }
+#endif
+        }
+
         // mul mat vec with integer dot product
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
         if (is_legacy_quant(tname) || tname == "mxfp4" || is_k_quant(tname) || tname == "iq1_s" || tname == "iq1_m" || tname == "iq4_xs") {

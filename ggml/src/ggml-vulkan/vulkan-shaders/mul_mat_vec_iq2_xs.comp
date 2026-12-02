@@ -3,7 +3,7 @@
 
 #include "mul_mat_vec_base.glsl"
 
-layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+MAT_VEC_LOCAL_SIZE
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
@@ -15,8 +15,13 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     // Precompute db multiplication factors
     float db_vals[NUM_ROWS];
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const float d = float(data_a[ibi].d);
-        const uint scale_raw = data_a[ibi].scales[ib32];
+#ifdef MAT_VEC_GLU
+        if (n == NUM_ROWS / 2) {
+            ibi = a_offset + first_row * num_blocks_per_row + i;
+        }
+#endif
+        const float d = float(A_READ(n, data_a, [ibi].d));
+        const uint scale_raw = A_READ(n, data_a, [ibi].scales[ib32]);
         const uint scale = (scale_raw >> nibble_shift) & 0xF;
         // Merge constant calculations d * (0.5 + scale) * 0.25 = d*0.125 + d*scale*0.25
         db_vals[n] = d * (0.125f + float(scale) * 0.25f);
@@ -24,11 +29,16 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     }
     ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+#ifdef MAT_VEC_GLU
+        if (n == NUM_ROWS / 2) {
+            ibi = a_offset + first_row * num_blocks_per_row + i;
+        }
+#endif
         // Preload grid and sign data for all l values
         vec4 grid0_vals[2], grid1_vals[2];
         uint sign_vals[2], sign7_vals[2];
         [[unroll]] for (uint l = 0; l < 2; ++l) {
-            const uint qs = data_a[ibi].qs[2 * itid + l];
+            const uint qs = A_READ(n, data_a, [ibi].qs[2 * itid + l]);
             sign_vals[l] = qs >> 9;
             sign7_vals[l] = bitCount(sign_vals[l]);
             const uvec2 grid_data = iq2xs_grid[qs & 511];
@@ -89,9 +99,12 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 }
 
 void main() {
+#ifdef MAT_VEC_GLU
+    glu_main(gl_WorkGroupSize);
+#else
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
-    init_iq_shmem(gl_WorkGroupSize);
+    init_iq_shmem(MAT_VEC_WG_SIZE);
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {
@@ -102,4 +115,5 @@ void main() {
         }
         compute_outputs(first_row, p.stride_d - first_row);
     }
+#endif
 }

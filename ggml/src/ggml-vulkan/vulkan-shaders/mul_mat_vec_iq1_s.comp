@@ -3,7 +3,7 @@
 
 #include "mul_mat_vec_base.glsl"
 
-layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+MAT_VEC_LOCAL_SIZE
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
@@ -20,11 +20,16 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
             uint ibi = a_offset + first_row * num_blocks_per_row + i;
 
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-                const float d = float(data_a[ibi].d);
-                const uint qh = data_a[ibi].qh[ib32];
+#ifdef MAT_VEC_GLU
+        if (n == NUM_ROWS / 2) {
+            ibi = a_offset + first_row * num_blocks_per_row + i;
+        }
+#endif
+                const float d = float(A_READ(n, data_a, [ibi].d));
+                const uint qh = A_READ(n, data_a, [ibi].qh[ib32]);
 
                 const float dl = d * float(2 * bitfieldExtract(qh, 12, 3) + 1);
-                const uint qs = data_a[ibi].qs[4 * ib32 + l];
+                const uint qs = A_READ(n, data_a, [ibi].qs[4 * ib32 + l]);
                 const uint idxhi = bitfieldExtract(qh, 3 * int(l), 3);
                 const uint16_t grid = uint16_t(iq1s_grid[qs | (idxhi << 8)]);
 
@@ -79,9 +84,12 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 }
 
 void main() {
+#ifdef MAT_VEC_GLU
+    glu_main(gl_WorkGroupSize);
+#else
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
-    init_iq_shmem(gl_WorkGroupSize);
+    init_iq_shmem(MAT_VEC_WG_SIZE);
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {
@@ -92,4 +100,5 @@ void main() {
         }
         compute_outputs(first_row, p.stride_d - first_row);
     }
+#endif
 }

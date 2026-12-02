@@ -115,8 +115,8 @@ const uint MAT_VEC_SLOTS = 1;
 #endif
 
 #ifdef MAT_VEC_GLU
-// The gate+up+GLU mode. A workgroup's first NUM_ROWS / 2 rows are gate rows, read from data_a, and the others are the same
-// rows of the up projection, read from data_a_up. GLU_ROW(n) is the matrix row of the workgroup's row n, and
+// The gate+up+GLU mode. A workgroup's first NUM_ROWS / 2 rows are gate rows, read from data_a, and the others are the
+// same rows of the up projection, read from data_a_up. GLU_ROW(n) is the matrix row of the workgroup's row n, and
 // A_READ(n, buffer, selector) reads its weights.
 #define GLU_UP(n) ((n) >= NUM_ROWS / 2)
 #define GLU_ROW(n) (GLU_UP(n) ? (n) - NUM_ROWS / 2 : (n))
@@ -198,7 +198,8 @@ void store_glu(const FLOAT_TYPE v[NUM_COLS][NUM_ROWS], const uint d_offset, cons
 shared FLOAT_TYPE slot_sh[MAT_VEC_SLOTS][NUM_ROWS];
 
 // Sums the expert slots' dot products (each already reduced in its subgroup) with the routing weights in data_fuse1
-// [n_used, n_tok], and writes the workgroup's NUM_ROWS results for token expert_i1. A skipped slot (expert id -1) adds 0.
+// [n_used, n_tok], and writes the workgroup's NUM_ROWS results for token expert_i1. A skipped slot (expert id -1) adds
+// 0.
 void sum_slots(const FLOAT_TYPE v[NUM_COLS][NUM_ROWS], const uint first_row) {
     const uint e = gl_LocalInvocationID.y;
     if (gl_LocalInvocationID.x == 0) {
@@ -404,8 +405,9 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
 #ifdef MAT_VEC_GLU
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows);
 
-// The main of the gate+up+GLU mode: each workgroup writes NUM_ROWS / 2 results. The host makes the row count a multiple of
-// NUM_ROWS / 2. The caller passes gl_WorkGroupSize, which this file can't use: it comes before the local size declaration.
+// The main of the gate+up+GLU mode: each workgroup writes NUM_ROWS / 2 results. The host makes the row count a multiple
+// of NUM_ROWS / 2. The caller passes gl_WorkGroupSize, which this file can't use: it comes before the local size
+// declaration.
 void glu_main(const uvec3 wgsize) {
     const uint first_row = (NUM_ROWS / 2) * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 #ifdef NEEDS_INIT_IQ_SHMEM

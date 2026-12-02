@@ -8972,7 +8972,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     ctx->prealloc_split_k_need_sync = true;
 }
 
-// The most nodes a MoE kernel fuses, as ggml_can_fuse_subgraph allows. This is also the size of op_srcs_fused_elementwise in
+// The most nodes a MoE fusion covers, as ggml_can_fuse_subgraph allows. This is also the size of op_srcs_fused_elementwise in
 // graph_compute.
 #define VK_MAX_FUSED_NODES 31
 
@@ -9002,9 +9002,9 @@ static bool ggml_vk_moe_bias_ok(const ggml_tensor * add_id) {
            ggml_is_contiguous(add_id->src[1]);
 }
 
-// The most tokens for which the MoE expert kernels are used. In benchmarks on an RTX 5090 with 2-8 sequences, the down
-// projection with the expert sum was faster up to 8 tokens, and gate+up up to 2. With more tokens, the separate gate and up
-// mat-vecs, which run concurrently, are faster.
+// The most tokens for which the MoE fusions are used. In benchmarks on an RTX 5090 with 2-8 sequences (with an earlier
+// fused kernel), the down projection with the expert sum was faster up to 8 tokens, and gate+up up to 2. With more
+// tokens, the separate gate and up mat-vecs, which run concurrently, are faster.
 static constexpr int64_t VK_MOE_SUM_MAX_TOKENS = 8;
 static constexpr int64_t VK_MOE_GATE_UP_MAX_TOKENS = 2;
 
@@ -9059,7 +9059,7 @@ static vk_pipeline ggml_vk_moe_down_sum_pipeline(const ggml_backend_vk_context *
 }
 
 // The number of sources of nodes node_idx + 1 .. node_idx + n that are nodes of the chain. The dispatch only writes the
-// last node, so the kernel can't read the others as inputs: a chain is only fused if these are the edges of its pattern.
+// last node, so the shader can't read the others as inputs: a chain is only fused if these are the edges of its pattern.
 static int ggml_vk_moe_inner_edges(const ggml_cgraph * cgraph, int node_idx, int n) {
     const auto begin = cgraph->nodes + node_idx;
     const auto end = begin + n + 1;
@@ -9169,7 +9169,7 @@ static int ggml_vk_moe_gate_up_nodes(const ggml_cgraph * cgraph, int node_idx) {
     return ok ? n : 0;
 }
 
-// Finds the fused MoE kernel that starts at node node_idx, from the ops and the edges of the graph alone, so that
+// Finds the MoE fusion that starts at node node_idx, from the ops and the edges of the graph alone, so that
 // graph_optimize gets the same result for every batch. Returns the number of nodes after node_idx that it covers, 0 if
 // there is none, and sets fusion to its kind, and ds for MOE_DOWN_SUM. graph_compute fuses it if ggml_vk_moe_tensors_ok
 // also accepts it.
@@ -9190,8 +9190,21 @@ static int ggml_vk_moe_pattern(const ggml_cgraph * cgraph, int node_idx, vk_moe_
     return 0;
 }
 
-// Whether the tensors of the fusion that ggml_vk_moe_pattern found at node_idx suit the kernel: the types, the shapes and
-// layouts, the number of tokens, the alignment of the bindings and the device's limits. Only graph_compute checks this.
+// The MoE modes dequantize the weights to float, so the expert projections stay on the int8 dot product shaders (MMVQ)
+// where the regular mat-vec for one token uses them, which on NVIDIA are the very small quants. Their float mat-vec
+// shaders are slower: for Qwen3-30B-A3B Q2_K on an RTX 4070 gate+up was 9% faster on MMVQ, and for Kimi-Linear IQ1_M on
+// an RTX 5090 the iq1_s down projection with the expert sum took 15.4 us, against 9.7 us on MMVQ with a separate sum.
+// AMD and Intel use MMVQ for most types when K >= 2048, so the fusions mostly don't run there yet.
+static bool ggml_vk_moe_uses_mmvq(const ggml_backend_vk_context * ctx, const ggml_tensor * mm) {
+    const ggml_tensor * a = mm->src[0];
+    return ctx->device->integer_dot_signed &&
+           ggml_vk_src1_prec_allows_q8(mm) &&
+           ggml_vk_should_use_mmvq(ctx->device, (uint32_t)a->ne[1], 1, (uint32_t)a->ne[0], a->type);
+}
+
+// Whether the tensors of the fusion that ggml_vk_moe_pattern found at node_idx suit the MoE modes of the mat-vec shaders:
+// the types, the shapes and layouts, the number of tokens, the alignment of the bindings and the device's limits. Only
+// graph_compute checks this.
 static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, int n,
                                    vk_moe_fusion fusion, const vk_moe_down_sum & ds) {
     const ggml_tensor * mm = cgraph->nodes[node_idx];
@@ -9210,15 +9223,7 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
         const ggml_tensor * up = cgraph->nodes[node_idx + (bias ? 2 : 1)];
         const ggml_tensor * sg = ggml_get_src_scale(mm, 0);
         const ggml_tensor * su = ggml_get_src_scale(up, 0);
-        // The gate+up+GLU mode dequantizes the weights to float. Gate and up stay on the int8 dot product shaders (MMVQ) where
-        // the regular mat-vec for one token uses them, which on NVIDIA are the very small quants: for Qwen3-30B-A3B Q2_K
-        // on an RTX 4070 that was 9% faster. AMD and Intel use MMVQ for most types when K >= 2048, so this fusion mostly
-        // doesn't run there yet. The down projection with the expert sum doesn't check this, because it stayed faster
-        // than MMVQ (by 8% for Qwen3-30B-A3B Q2_K and Kimi-Linear IQ1_M on an RTX 5090).
-        const ggml_tensor * a = mm->src[0];
-        if (ctx->device->integer_dot_signed &&
-            ggml_vk_src1_prec_allows_q8(mm) &&
-            ggml_vk_should_use_mmvq(ctx->device, (uint32_t)a->ne[1], 1, (uint32_t)a->ne[0], a->type)) {
+        if (ggml_vk_moe_uses_mmvq(ctx, mm)) {
             return false;
         }
         // A dense FFN only if it is small (n_ff <= n_embd), such as a shared expert. Wider ones were faster with the
@@ -9236,6 +9241,9 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
                (!bias || ggml_vk_moe_bias_ok(cgraph->nodes[node_idx + 3]));
     }
     // MOE_DOWN_SUM
+    if (ggml_vk_moe_uses_mmvq(ctx, mm)) {
+        return false;
+    }
     const ggml_tensor * ids = mm->src[2];
     const int64_t n_tok = ids->ne[1];
     const int64_t M = mm->ne[0];

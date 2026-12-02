@@ -200,7 +200,7 @@ enum vk_moe_fusion {
     VK_MOE_DOWN_SUM,
 };
 
-// The node sequences of the fused MoE kernels, as llama-graph builds them. The down projection and expert sum has a
+// The node sequences of the fused MoE ops, as llama-graph builds them. The down projection and expert sum has a
 // variable number of nodes, see vk_moe_down_sum.
 static constexpr std::initializer_list<ggml_op> moe_gate_up_pattern      { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
 static constexpr std::initializer_list<ggml_op> dense_gate_up_pattern    { GGML_OP_MUL_MAT,    GGML_OP_MUL_MAT,    GGML_OP_GLU };

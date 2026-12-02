@@ -31,7 +31,8 @@
 #define DEQUANT(n, ib, iqs) (GLU_UP(n) ? dequantize_up(ib, iqs, a_offset) : dequantize(ib, iqs, a_offset))
 #define DEQUANT1(n, ib, iqs) (GLU_UP(n) ? dequantize1_up(ib, iqs, a_offset) : dequantize1(ib, iqs, a_offset))
 #define DEQUANT4(n, ib, iqs) (GLU_UP(n) ? dequantize4_up(ib, iqs, a_offset) : dequantize4(ib, iqs, a_offset))
-#define DEQUANT4_2ALIGNED(n, ib, iqs) (GLU_UP(n) ? dequantize4_2aligned_up(ib, iqs, a_offset) : dequantize4_2aligned(ib, iqs, a_offset))
+#define DEQUANT4_2ALIGNED(n, ib, iqs) \
+    (GLU_UP(n) ? dequantize4_2aligned_up(ib, iqs, a_offset) : dequantize4_2aligned(ib, iqs, a_offset))
 #define GET_DM(n, ib) (GLU_UP(n) ? get_dm_up(ib, a_offset) : get_dm(ib, a_offset))
 #else
 #define DEQUANT(n, ib, iqs) dequantize(ib, iqs, a_offset)

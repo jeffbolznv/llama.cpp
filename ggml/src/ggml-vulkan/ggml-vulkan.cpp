@@ -16544,8 +16544,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             }
             if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
                 // Look for an additional scale op to fuse - occurs in deepseek2 and nemotron3 nano.
-                if (ggml_can_fuse_subgraph(cgraph, i + ctx->num_additional_fused_ops - 1, { GGML_OP_DIV, GGML_OP_RESHAPE, GGML_OP_SCALE }, { i + ctx->num_additional_fused_ops + 1 }) ||
-                    ggml_can_fuse_subgraph(cgraph, i + ctx->num_additional_fused_ops, { GGML_OP_GET_ROWS, GGML_OP_SCALE }, { i + ctx->num_additional_fused_ops + 1 })) {
+                const int last = i + ctx->num_additional_fused_ops;
+                if (last + 1 < cgraph->n_nodes && cgraph->nodes[last + 1]->src[0] == cgraph->nodes[last] &&
+                    (ggml_can_fuse_subgraph(cgraph, last - 1, { GGML_OP_DIV, GGML_OP_RESHAPE, GGML_OP_SCALE }, { last + 1 }) ||
+                     ggml_can_fuse_subgraph(cgraph, last, { GGML_OP_GET_ROWS, GGML_OP_SCALE }, { last + 1 }))) {
                     ctx->fused_topk_moe_scale = true;
                     ctx->num_additional_fused_ops++;
                     op_srcs_fused_elementwise[ctx->num_additional_fused_ops] = false;
@@ -16717,390 +16719,244 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     UNUSED(backend);
 }
 
-void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params)
-{
-    VK_LOG_DEBUG("ggml_vk_graph_optimize(" << graph->n_nodes << " nodes)");
-    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+struct vk_fusion_pattern {
+    std::initializer_list<ggml_op> ops;
+    std::initializer_list<std::array<int, 3>> edges; // empty for a single producer-consumer chain
+    enum { normal, topk_moe, hc_post } kind = normal;
+};
 
+// Planning happens before allocation. Match topology here; graph_compute checks the actual shader requirements.
+static const vk_fusion_pattern vk_fusion_patterns[] = {
+    { topk_moe_early_softmax_norm<GGML_OP_CLAMP>,       topk_moe_early_softmax_norm_edges,      vk_fusion_pattern::topk_moe },
+    { topk_moe_sigmoid_norm_bias<GGML_OP_CLAMP>,        topk_moe_sigmoid_norm_bias_edges,       vk_fusion_pattern::topk_moe },
+    { topk_moe_sqrt_softplus_norm_bias<GGML_OP_CLAMP>,  topk_moe_sqrt_softplus_norm_bias_edges, vk_fusion_pattern::topk_moe },
+    { topk_moe_early_softmax, topk_moe_early_softmax_edges, vk_fusion_pattern::topk_moe },
+    { topk_moe_late_softmax,  topk_moe_late_softmax_edges,  vk_fusion_pattern::topk_moe },
+    { topk_qsa_pattern, topk_qsa_edges },
+    { hc_post_gate_pattern, hc_post_gate_edges, vk_fusion_pattern::hc_post },
+    { snake_pattern, {} },
+    { rms_norm_mul_rope_view_set_rows_pattern, {} },
+    { rms_norm_mul_add_mul_pattern, {} },
+    { rms_norm_mul_add_pattern, {} },
+    { { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE }, {} },
+    { rms_norm_view_set_rows_pattern, {} },
+    { rope_view_set_rows_pattern, {} },
+    { { GGML_OP_RMS_NORM, GGML_OP_MUL }, {} },
+    { { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD }, {} },
+    { { GGML_OP_MUL_MAT, GGML_OP_ADD }, {} },
+    { { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_MUL }, {} },
+    { { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID }, {} },
+    { { GGML_OP_MUL_MAT_ID, GGML_OP_MUL }, {} },
+    { { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, {} },
+    { { GGML_OP_SSM_CONV, GGML_OP_UNARY }, {} },
+    { { GGML_OP_UNARY, GGML_OP_MUL }, {} },
+};
+
+struct vk_schedule_node {
+    ggml_tensor * tensor;
+    int group_size; // Valid at the start of a group.
+    bool single_use; // Graph outputs also have to keep their value.
+};
+
+using vk_schedule = std::vector<vk_schedule_node>;
+static constexpr int vk_schedule_window = 20;
+
+// Preserve producer edges and read/write, write/read and write/write hazards through views.
+static bool ggml_vk_cannot_reorder(const ggml_tensor * a, const ggml_tensor * b) {
+    auto base = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+    if (base(a) == base(b)) {
+        return true;
+    }
+    const bool access = !ggml_op_is_empty(a->op) && !ggml_op_is_empty(b->op);
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (b->src[s] == a || (access && ((b->src[s] && base(b->src[s]) == base(a)) ||
+                                           (a->src[s] && base(a->src[s]) == base(b))))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ggml_vk_matches_pattern(const vk_fusion_pattern & pattern, const vk_schedule_node * nodes, int count) {
+    for (int i = 0; i < count; ++i) {
+        const ggml_tensor * node = nodes[i].tensor;
+        const ggml_op op = pattern.ops.begin()[i];
+        // Normalized MoE weights either clamp the denominator or add a bias with SCALE.
+        if (node->op != op && !(pattern.kind == vk_fusion_pattern::topk_moe && op == GGML_OP_CLAMP && node->op == GGML_OP_SCALE)) {
+            return false;
+        }
+        // A fused chain elides its intermediates, so only the next node may need their values.
+        if (pattern.edges.size() == 0 && i > 0) {
+            const vk_schedule_node & prev = nodes[i - 1];
+            if (!prev.single_use ||
+                (node->src[0] != prev.tensor && node->src[1] != prev.tensor)) {
+                return false;
+            }
+            // UNARY before MUL uses the unary-mul shader. After SSM_CONV or its bias ADD, only SiLU can fuse.
+            if ((prev.tensor->op == GGML_OP_UNARY && ggml_vk_unary_mul_op_index(ggml_get_unary_op(prev.tensor)) < 0) ||
+                (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) != GGML_UNARY_OP_SILU)) {
+                return false;
+            }
+        }
+    }
+    // Branched patterns specify which producer feeds each input slot.
+    for (const auto & edge : pattern.edges) {
+        if (edge[0] < count && nodes[edge[0]].tensor->src[edge[1]] != nodes[edge[2]].tensor) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Return the number of consecutive nodes to group at i. The first matching pattern wins, or the node forms a group of one.
+// The allocator pass only needs patterns that extend input lifetimes.
+static int ggml_vk_fusion_size(const vk_schedule & order, int i, bool alloc_deps_only = false) {
+    for (const auto & pattern : vk_fusion_patterns) {
+        const int count = (int) pattern.ops.size();
+        if ((alloc_deps_only && pattern.kind == vk_fusion_pattern::normal) || order[i].tensor->op != *pattern.ops.begin() ||
+            count > (int) order.size() - i || !ggml_vk_matches_pattern(pattern, &order[i], count)) {
+            continue;
+        }
+        const int end = i + count;
+        // Top-k MoE can also scale the weights produced by GET_ROWS or by DIV followed by RESHAPE.
+        if (pattern.kind == vk_fusion_pattern::topk_moe && end < (int) order.size() &&
+            (order[end - 1].tensor->op == GGML_OP_GET_ROWS || order[end - 2].tensor->op == GGML_OP_DIV) &&
+            order[end].tensor->op == GGML_OP_SCALE && order[end].tensor->src[0] == order[end - 1].tensor) {
+            return count + 1;
+        }
+        return count;
+    }
+    return 1;
+}
+
+static void ggml_vk_group_fusions(vk_schedule & order, const vk_device & device) {
+    for (int i = 0; i < (int) order.size();) {
+        int end = i + ggml_vk_fusion_size(order, i);
+        // An ADD chain can feed RMS_NORM partials in the next dispatch.
+        if (order[i].tensor->op == GGML_OP_ADD) {
+            while (device->multi_add && end < (int) order.size() && end - i < MAX_FUSED_ADDS &&
+                   order[end].tensor->op == GGML_OP_ADD && order[end - 1].single_use && !order[end - 1].tensor->view_src &&
+                   (order[end].tensor->src[0] == order[end - 1].tensor || order[end].tensor->src[1] == order[end - 1].tensor)) {
+                ++end;
+            }
+            if (device->add_rms_fusion && end < (int) order.size() && order[end].tensor->op == GGML_OP_RMS_NORM &&
+                order[end].tensor->src[0] == order[end - 1].tensor) {
+                end += ggml_vk_fusion_size(order, end);
+            }
+        }
+        order[i].group_size = end - i;
+        i = end;
+    }
+}
+
+// Can the group at j pass every node in [first, j)?
+static bool ggml_vk_can_move_group(const vk_schedule & order, int j, int first) {
+    for (int k = j; k < j + order[j].group_size; ++k) {
+        for (int c = first; c < j; ++c) {
+            if (ggml_vk_cannot_reorder(order[c].tensor, order[k].tensor)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool ggml_vk_can_extend_group(const vk_schedule & order, int start, int ready, int j) {
+    // Match the proposed chain before moving either group.
+    vk_schedule_node chain[vk_schedule_window];
+    const int prefix = ready - start;
+    const int count = prefix + order[j].group_size;
+    if (count > vk_schedule_window) {
+        return false;
+    }
+    std::copy_n(&order[start], prefix, chain);
+    std::copy_n(&order[j], order[j].group_size, chain + prefix);
+    for (const auto & pattern : vk_fusion_patterns) {
+        if (pattern.edges.size() == 0 && count <= (int) pattern.ops.size() &&
+            ggml_vk_matches_pattern(pattern, chain, count)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int ggml_vk_follow_consumer(vk_schedule & order, int start, int ready, int limit) {
+    for (int j = ready; j < limit && order[ready - 1].single_use;) {
+        const int size = order[j].group_size;
+        const ggml_tensor * producer = order[ready - 1].tensor;
+        if (order[j].tensor->src[0] != producer && order[j].tensor->src[1] != producer) {
+            j += size;
+            continue;
+        }
+        if (!ggml_vk_can_extend_group(order, start, ready, j) || !ggml_vk_can_move_group(order, j, ready)) {
+            break;
+        }
+        std::rotate(order.begin() + ready, order.begin() + j, order.begin() + j + size);
+        ready += size;
+        j = ready;
+    }
+    return ready;
+}
+
+static void ggml_vk_schedule_groups(vk_schedule & order) {
+    for (int first = 0; first < (int) order.size();) {
+        const int limit = first + std::min(vk_schedule_window, (int) order.size() - first);
+        int ready = first;
+        // Issue independent work first, then drain ready views for the next wave.
+        for (bool views : { false, true }) {
+            for (int j = ready; j < limit;) {
+                const int size = order[j].group_size;
+                const bool view = size == 1 && ggml_op_is_empty(order[j].tensor->op);
+                if (j != first && (view != views || !ggml_vk_can_move_group(order, j, views ? ready : first))) {
+                    j += size;
+                    continue;
+                }
+                std::rotate(order.begin() + ready, order.begin() + j, order.begin() + j + size);
+                const int group_end = ready + size;
+                ready = ggml_vk_follow_consumer(order, ready, group_end, limit);
+                j = ready == group_end ? j + size : ready;
+            }
+        }
+        first = ready;
+    }
+}
+
+// Keep external inputs of top-k MoE and HC_POST alive through the final store.
+static void ggml_vk_fusion_alloc_deps(const vk_schedule & order, ggml_backend_graph_optimize_params * params) {
+    for (int i = 0; i < (int) order.size(); ++i) {
+        const int count = ggml_vk_fusion_size(order, i, /* alloc_deps_only = */ true);
+        if (count == 1) {
+            continue;
+        }
+        std::set<ggml_tensor *> seen;
+        for (int j = i; j < i + count; ++j) {
+            for (ggml_tensor * src : order[j].tensor->src) {
+                if (src && seen.insert(src).second) {
+                    params->add_alloc_dep(params->user_data, src, order[i + count - 1].tensor);
+                }
+            }
+            seen.insert(order[j].tensor);
+        }
+    }
+}
+
+void ggml_vk_graph_optimize(ggml_backend_t backend, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
+    VK_LOG_DEBUG("ggml_vk_graph_optimize(" << graph->n_nodes << " nodes)");
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
     if (ctx->device->disable_graph_optimize) {
         return;
     }
-
-    auto const &is_empty = [](const ggml_tensor * node) -> bool {
-        return node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE;
-    };
-
-    auto const &is_src_of = [&is_empty](const ggml_tensor *dst, const ggml_tensor *src) -> bool {
-        auto const &base = [](const ggml_tensor * tensor) {
-            return tensor->view_src ? tensor->view_src : tensor;
-        };
-        for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
-            if (dst->src[s] == src) {
-                return true;
-            }
-            if (is_empty(dst) || is_empty(src)) {
-                continue;
-            }
-            // A source view of dst may read storage written through a different view by src.
-            if (dst->src[s] && base(dst->src[s]) == base(src)) {
-                return true;
-            }
-            // Moving dst forward may overwrite storage still read through a view by src.
-            if (src->src[s] && base(dst) == base(src->src[s])) {
-                return true;
-            }
-        }
-        // implicit dependency if they view the same tensor
-        if (base(dst) == base(src)) {
-            return true;
-        }
-        return false;
-    };
-
-    std::vector<ggml_tensor *> new_order;
-    std::vector<bool> used(graph->n_nodes, false);
-    std::set<ggml_tensor *> used_node_set;
-
-    int first_unused = 0;
-
-    // scheduled or zero-compute nodes in [lo, hi)
-    auto const &empty_or_scheduled_between = [&](int lo, int hi) -> bool {
-        for (int v = lo; v < hi; ++v) {
-            if (!used[v] && !is_empty(graph->nodes[v])) {
-                return false;
-            }
-        }
-        return true;
-    };
-    while (first_unused < graph->n_nodes) {
-        std::vector<int> current_set;
-
-        // Check for fusion patterns and avoid reordering them
-        auto const &match_pattern = [&](const std::initializer_list<ggml_op> &pattern, int start) -> bool {
-            if (start + (int)pattern.size() <= graph->n_nodes) {
-                bool is_pattern = true;
-                for (size_t j = 0; j < pattern.size(); ++j) {
-                    if (graph->nodes[start + j]->op != pattern.begin()[j] || used[start + j]) {
-                        is_pattern = false;
-                    }
-                }
-                return is_pattern;
-            }
-            return false;
-        };
-
-        auto const &keep_pattern = [&](const std::initializer_list<ggml_op> &pattern) -> bool {
-            if (match_pattern(pattern, first_unused)) {
-                for (size_t j = 0; j < pattern.size(); ++j) {
-                    new_order.push_back(graph->nodes[first_unused + j]);
-                    used_node_set.insert(graph->nodes[first_unused + j]);
-                    used[first_unused + j] = true;
-                }
-                while (first_unused < graph->n_nodes && used[first_unused]) {
-                    first_unused++;
-                }
-                return true;
-            }
-            return false;
-        };
-
-        auto const &add_pattern_alloc_deps = [&](const std::initializer_list<ggml_op> &pattern, int last_node) {
-            // Keep external inputs alive through the fused output.
-            std::set<ggml_tensor *> seen;
-            for (size_t j = 0; j < pattern.size(); ++j) {
-                ggml_tensor * node = graph->nodes[first_unused + j];
-                for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
-                    ggml_tensor * src = node->src[s];
-                    if (src && seen.insert(src).second) {
-                        params->add_alloc_dep(params->user_data, src, graph->nodes[last_node]);
-                    }
-                }
-                seen.insert(node);
-            }
-        };
-
-        auto const &keep_topk_moe_pattern = [&](const std::initializer_list<ggml_op> &pattern) -> bool {
-            if (!match_pattern(pattern, first_unused)) {
-                return false;
-            }
-
-            int last_node = first_unused + (int) pattern.size() - 1;
-            // Some TOPK_MOE variants fuse a trailing scale.
-            if (last_node + 1 < graph->n_nodes && graph->nodes[last_node + 1]->op == GGML_OP_SCALE) {
-                last_node++;
-            }
-
-            add_pattern_alloc_deps(pattern, last_node);
-
-            return keep_pattern(pattern);
-        };
-
-        if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph, first_unused, TOPK_MOE_EARLY_SOFTMAX_NORM))) {
-            continue;
-        }
-        if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph, first_unused, TOPK_MOE_SIGMOID_NORM_BIAS))) {
-            continue;
-        }
-        if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph, first_unused, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS))) {
-            continue;
-        }
-        if (keep_topk_moe_pattern(topk_moe_early_softmax)) {
-            continue;
-        }
-        if (keep_topk_moe_pattern(topk_moe_late_softmax)) {
-            continue;
-        }
-        if (keep_pattern(snake_pattern)) {
-            continue;
-        }
-        if (keep_pattern(topk_qsa_pattern)) {
-            continue;
-        }
-
-        if (keep_pattern(rms_norm_mul_add_mul_pattern)) {
-            continue;
-        }
-        if (keep_pattern(rms_norm_mul_add_pattern)) {
-            continue;
-        }
-        if (keep_pattern(rms_norm_mul_rope_view_set_rows_pattern)) {
-            continue;
-        }
-        if (keep_pattern(rms_norm_view_set_rows_pattern)) {
-            continue;
-        }
-        if (keep_pattern(rope_view_set_rows_pattern)) {
-            continue;
-        }
-        if (match_pattern(hc_post_gate_pattern, first_unused)) {
-            add_pattern_alloc_deps(hc_post_gate_pattern, first_unused + (int) hc_post_gate_pattern.size() - 1);
-            keep_pattern(hc_post_gate_pattern);
-            continue;
-        }
-
-        // First, grab the next unused node.
-        current_set.push_back(first_unused);
-
-        // Loop through the next N nodes. Grab any that don't depend on other nodes that
-        // haven't already been run. Nodes that have already been run have used[i] set
-        // to true. Allow nodes that depend on the previous node if it's a fusion pattern
-        // that we support (e.g. RMS_NORM + MUL).
-        // This first pass only grabs "real" (non-view nodes). Second pass grabs view nodes.
-        // The goal is to not interleave real and view nodes in a way that breaks fusion.
-        const int NUM_TO_CHECK = 20;
-        for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
-            if (used[j]) {
-                continue;
-            }
-            if (is_empty(graph->nodes[j])) {
-                continue;
-            }
-            // Protect every interior QSA node (not just the start): the mask branch is
-            // independent, so it gets pulled out and breaks keep_pattern otherwise.
-            auto const &in_qsa_pattern = [&](int n) -> bool {
-                for (int o = 0; o < (int) topk_qsa_pattern.size(); ++o) {
-                    if (n - o >= 0 && match_pattern(topk_qsa_pattern, n - o)) {
-                        return true;
-                    }
-                }
-                return false;
-            };
-            if (match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_EARLY_SOFTMAX_NORM), j) ||
-                match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SIGMOID_NORM_BIAS), j) ||
-                match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS), j) ||
-                match_pattern(topk_moe_early_softmax, j) ||
-                match_pattern(topk_moe_late_softmax, j) ||
-                match_pattern(snake_pattern, j) ||
-                in_qsa_pattern(j) ||
-                match_pattern(rms_norm_mul_add_mul_pattern, j) ||
-                match_pattern(rms_norm_mul_add_pattern, j) ||
-                match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
-                match_pattern(rms_norm_view_set_rows_pattern, j) ||
-                match_pattern(rope_view_set_rows_pattern, j) ||
-                match_pattern(hc_post_gate_pattern, j)) {
-                continue;
-            }
-            bool ok = true;
-            for (int c = first_unused; c < j; ++c) {
-                if (!used[c] &&
-                    is_src_of(graph->nodes[j], graph->nodes[c]) &&
-                    !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_RMS_NORM && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
-                    !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_UNARY && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
-                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT && graph->nodes[j]->op == GGML_OP_ADD) &&
-                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_ADD_ID) &&
-                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_MUL) &&
-                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_ADD && graph->nodes[j]->op == GGML_OP_ADD) &&
-                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_SSM_CONV && graph->nodes[j]->op == GGML_OP_ADD) &&
-                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_SSM_CONV && graph->nodes[j]->op == GGML_OP_UNARY)) {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok) {
-                current_set.push_back(j);
-
-                int rope_idx = j;
-
-                // When we've found RMS_NORM + MUL, try to find a ROPE that uses it
-                if (j > 0 &&
-                    graph->nodes[j]->op == GGML_OP_MUL &&
-                    graph->nodes[j-1]->op == GGML_OP_RMS_NORM) {
-                    for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
-                        if (graph->nodes[k]->op == GGML_OP_ROPE &&
-                            graph->nodes[k]->src[0] == graph->nodes[j] &&
-                            // Check that other srcs are already valid
-                            graph->nodes[k]->src[1]->op == GGML_OP_NONE &&
-                            (graph->nodes[k]->src[2] == nullptr || graph->nodes[k]->src[2]->op == GGML_OP_NONE)) {
-                            rope_idx = k;
-                            current_set.push_back(rope_idx);
-                            used[rope_idx] = true;
-                            break;
-                        }
-                    }
-                }
-                // Look for ROPE/RMS_NORM + VIEW + SET_ROWS and make them consecutive
-                if (graph->nodes[rope_idx]->op == GGML_OP_ROPE || graph->nodes[rope_idx]->op == GGML_OP_RMS_NORM) {
-                    int view_idx = -1;
-                    int set_rows_idx = -1;
-                    for (int k = rope_idx + 1; k < std::min(rope_idx + 15, graph->n_nodes); ++k) {
-                        if (used[k]) {
-                            continue;
-                        }
-                        if (view_idx == -1 && graph->nodes[k]->op == GGML_OP_VIEW && graph->nodes[k]->src[0] == graph->nodes[rope_idx]) {
-                            view_idx = k;
-                            continue;
-                        }
-                        if (view_idx != -1 && graph->nodes[k]->op == GGML_OP_SET_ROWS && graph->nodes[k]->src[0] == graph->nodes[view_idx]) {
-                            set_rows_idx = k;
-                            break;
-                        }
-                    }
-                    if (set_rows_idx != -1) {
-                        const int node_idxs[] = { rope_idx, view_idx, set_rows_idx };
-                        const ggml_op ops[] = { graph->nodes[rope_idx]->op, GGML_OP_VIEW, GGML_OP_SET_ROWS };
-                        bool can_pull = ggml_can_fuse_subgraph_ext(graph, node_idxs, 3, ops, &set_rows_idx, 1);
-
-                        for (int c = rope_idx + 1; can_pull && c < set_rows_idx; ++c) {
-                            if (!used[c] && c != view_idx && !is_empty(graph->nodes[c]) &&
-                                is_src_of(graph->nodes[set_rows_idx], graph->nodes[c])) {
-                                can_pull = false;
-                            }
-                        }
-
-                        if (can_pull) {
-                            current_set.push_back(view_idx);
-                            current_set.push_back(set_rows_idx);
-                            used[view_idx] = true;
-                            used[set_rows_idx] = true;
-                        }
-                    }
-                }
-                // Look for MUL_MAT_ID + ADD_ID + MUL
-                if (j > 0 &&
-                    graph->nodes[j]->op == GGML_OP_ADD_ID &&
-                    graph->nodes[j-1]->op == GGML_OP_MUL_MAT_ID) {
-                    for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
-                        if (graph->nodes[k]->op == GGML_OP_MUL &&
-                            graph->nodes[k]->src[0] == graph->nodes[j] &&
-                            // src1 must either be weights or already processed
-                            (graph->nodes[k]->src[1]->op == GGML_OP_NONE || used_node_set.find(graph->nodes[k]->src[1]) != used_node_set.end())) {
-                            current_set.push_back(k);
-                            used[k] = true;
-                            break;
-                        }
-                    }
-                }
-                // Look for MUL_MAT + ADD + ADD
-                if (j > 0 &&
-                    graph->nodes[j]->op == GGML_OP_ADD &&
-                    graph->nodes[j-1]->op == GGML_OP_MUL_MAT) {
-                    for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
-                        if (graph->nodes[k]->op == GGML_OP_ADD &&
-                            graph->nodes[k]->src[0] == graph->nodes[j] &&
-                            // src1 must either be weights or already processed
-                            (graph->nodes[k]->src[1]->op == GGML_OP_NONE || used_node_set.find(graph->nodes[k]->src[1]) != used_node_set.end())) {
-                            current_set.push_back(k);
-                            used[k] = true;
-                            break;
-                        }
-                    }
-                }
-                // SSM_CONV + ADD + UNARY: pull the consuming UNARY forward
-                if (j > 0 &&
-                    graph->nodes[j]->op == GGML_OP_ADD &&
-                    graph->nodes[j-1]->op == GGML_OP_SSM_CONV) {
-                    for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
-                        if (graph->nodes[k]->op == GGML_OP_UNARY &&
-                            graph->nodes[k]->src[0] == graph->nodes[j]) {
-                            current_set.push_back(k);
-                            used[k] = true;
-                            break;
-                        }
-                    }
-                }
-                // UNARY + MUL: pull the consuming MUL forward
-                if (j > 0 &&
-                    graph->nodes[j]->op == GGML_OP_UNARY) {
-                    for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
-                        ggml_tensor * mul = graph->nodes[k];
-                        if (mul->op != GGML_OP_MUL || (mul->src[0] != graph->nodes[j] && mul->src[1] != graph->nodes[j])) {
-                            continue;
-                        }
-                        ggml_tensor * other = (mul->src[0] == graph->nodes[j]) ? mul->src[1] : mul->src[0];
-                        // the other src must either be weights or already processed
-                        if (!(other->op == GGML_OP_NONE || used_node_set.find(other) != used_node_set.end())) {
-                            continue;
-                        }
-                        if (!ggml_vk_can_fuse_unary_mul(graph, j, k)) {
-                            continue;
-                        }
-                        current_set.push_back(k);
-                        used[k] = true;
-                        break;
-                    }
-                }
-            }
-        }
-        // Second pass grabs view nodes.
-        // Skip this if it would break a fusion optimization (don't split up add->rms_norm or add->add).
-        if (graph->nodes[current_set.back()]->op != GGML_OP_ADD) {
-            for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
-                if (used[j]) {
-                    continue;
-                }
-                if (!is_empty(graph->nodes[j])) {
-                    continue;
-                }
-                bool ok = true;
-                for (int c = first_unused; c < j; ++c) {
-                    bool c_in_current_set = std::find(current_set.begin(), current_set.end(), c) != current_set.end();
-                    // skip views whose srcs haven't been processed.
-                    if (!used[c] &&
-                        is_src_of(graph->nodes[j], graph->nodes[c]) &&
-                        !c_in_current_set) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (ok) {
-                    current_set.push_back(j);
-                }
-            }
-        }
-
-        // Push the current set into new_order
-        for (auto c : current_set) {
-            new_order.push_back(graph->nodes[c]);
-            used_node_set.insert(graph->nodes[c]);
-            used[c] = true;
-        }
-        while (first_unused < graph->n_nodes && used[first_unused]) {
-            first_unused++;
-        }
-    }
-    // Replace the graph with the new order.
+    vk_schedule order;
+    order.reserve(graph->n_nodes);
     for (int i = 0; i < graph->n_nodes; ++i) {
-        graph->nodes[i] = new_order[i];
+        ggml_tensor * node = graph->nodes[i];
+        order.push_back({ node, 1, ggml_node_get_use_count(graph, i) == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) });
+    }
+    ggml_vk_group_fusions(order, ctx->device);
+    ggml_vk_schedule_groups(order);
+    ggml_vk_fusion_alloc_deps(order, params);
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        graph->nodes[i] = order[i].tensor;
     }
 }
 

@@ -6369,6 +6369,174 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     }
 };
 
+// Fills the inputs of the fused MoE tests: distinct experts per token in "ids", and uniform values elsewhere.
+static void init_moe_tensors(ggml_context * ctx, int n_mats) {
+    std::random_device rd;
+    std::default_random_engine rng(rd());
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (strcmp(t->name, "ids") == 0) {
+            std::vector<int32_t> data(ggml_nelements(t));
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<int32_t> e(n_mats);
+                for (int i = 0; i < n_mats; i++) { e[i] = i; }
+                std::shuffle(e.begin(), e.end(), rng);
+                std::copy_n(e.begin(), t->ne[0], data.begin() + r * t->ne[0]);
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        } else if (t->op == GGML_OP_NONE) {
+            init_tensor_uniform(t);
+        }
+    }
+}
+
+// The mat-mul of the fused MoE tests: MUL_MAT_ID with ids, otherwise MUL_MAT. scale selects the weight scale: 0 for none
+// (but one value if the type needs it), 1 for one value, 2 for one per expert (per row for MUL_MAT), and 3 for one per row
+// and expert.
+static ggml_tensor * moe_mul_mat(ggml_context * ctx, ggml_tensor * w, ggml_tensor * x, ggml_tensor * ids, int scale) {
+    if (scale == 0 && ggml_needs_scale(w->type)) {
+        scale = 1;
+    }
+    ggml_tensor * scale_w = nullptr;
+    ggml_tensor * scale_a = nullptr;
+    if (scale == 1) {
+        scale_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    } else if (scale == 2) {
+        scale_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ids ? w->ne[2] : w->ne[1]);
+    } else if (scale == 3) {
+        scale_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[1], w->ne[2]);
+    }
+    if (scale_w) {
+        scale_a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    }
+    return ids ? ggml_mul_mat_id_ext(ctx, w, x, ids, scale_w, scale_a) : ggml_mul_mat_ext(ctx, w, x, scale_w, scale_a);
+}
+
+// The GLU of the fused MoE tests. swiglu_oai uses gpt-oss's parameters, and the limit of swiglu_clamp clamps some values.
+static ggml_tensor * moe_glu(ggml_context * ctx, ggml_tensor * g, ggml_tensor * u, ggml_glu_op op) {
+    switch (op) {
+        case GGML_GLU_OP_SWIGLU_OAI:   return ggml_swiglu_oai(ctx, g, u, 1.702f, 7.0f);
+        case GGML_GLU_OP_SWIGLU_CLAMP: return ggml_swiglu_clamp(ctx, g, u, 7.0f);
+        default:                       return ggml_glu_split(ctx, g, u, op);
+    }
+}
+
+// The MoE gate and up projections with their GLU, for decode: GLU(MUL_MAT_ID(gate), MUL_MAT_ID(up)).
+struct test_moe_gate_up : public test_case {
+    const ggml_type type;
+    const int n_mats, n_used; // n_mats 0 means a dense FFN (MUL_MATs, no ids)
+    const int64_t m, n, k;
+    const bool merged;     // gate and up rows in one tensor (gate_up_exps), split by views
+    const bool bias;       // per-expert biases (ADD_ID), as in gpt-oss
+    const ggml_glu_op glu;
+    const int scale;       // weight scales, see moe_mul_mat
+    // Cases the kernels must not fuse: 1, the gate is a graph output; 2, another node reads the merged gate view; 3, the up
+    // projection and the GLU are in the graph, but only the gate is computed; 4, the gate is also the up projection's weight
+    // scale, one per row and expert. And one the kernel must handle: 5, one expert, whose weights are views with a stride of
+    // 0 between experts, and the first token skips its slot (expert id -1). The kernel must not take the stride of 0 for a
+    // dense MUL_MAT, which ignores the ids.
+    const int extra;
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_GATE_UP";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR10(type, n_mats, n_used, m, n, k, merged, bias, scale, extra) + ",glu=" + ggml_glu_op_name(glu);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * 2 * m * k * n * n_used;
+    }
+
+    test_moe_gate_up(ggml_type type = GGML_TYPE_Q4_K, int n_mats = 32, int n_used = 4, int64_t m = 512, int64_t n = 1, int64_t k = 2048,
+                     bool merged = false, bool bias = false, ggml_glu_op glu = GGML_GLU_OP_SWIGLU, int scale = 0, int extra = 0)
+        : type(type), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k), merged(merged), bias(bias), glu(glu), scale(scale), extra(extra) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        if (n_mats == 0) {
+            ggml_tensor * x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+            ggml_tensor * gate_w = ggml_new_tensor_2d(ctx, type, k, m);
+            ggml_tensor * up_w   = ggml_new_tensor_2d(ctx, type, k, m);
+            return moe_glu(ctx, moe_mul_mat(ctx, gate_w, x, nullptr, scale), moe_mul_mat(ctx, up_w, x, nullptr, scale), glu);
+        }
+        // With several tokens, the ids are the first n_used of each token's row, like llama.cpp's view of the top-k result.
+        ggml_tensor * ids    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n > 1 ? n_mats : n_used, n);
+        ggml_tensor * x      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, n);
+        ggml_set_name(ids, "ids");
+        if (n > 1) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+        }
+        if (merged) {
+            ggml_tensor * gate_up_w = ggml_new_tensor_3d(ctx, type, k, 2 * m, n_mats);
+            ggml_tensor * gu = moe_mul_mat(ctx, gate_up_w, x, ids, scale);
+            ggml_tensor * g = ggml_view_3d(ctx, gu, m, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
+            ggml_tensor * u = ggml_view_3d(ctx, gu, m, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], m * gu->nb[0]);
+            ggml_tensor * out = moe_glu(ctx, g, u, glu);
+            if (extra == 2) {
+                out = ggml_add(ctx, out, ggml_scale(ctx, g, 0.5f));
+            }
+            if (extra == 3) {
+                if (mode == MODE_TEST) {
+                    ggml_build_forward_order(gf, out);
+                }
+                return g;
+            }
+            return out;
+        }
+        ggml_tensor * gate_w = ggml_new_tensor_3d(ctx, type, k, m, n_mats);
+        ggml_tensor * up_w   = ggml_new_tensor_3d(ctx, type, k, m, n_mats);
+        if (extra == 5) {
+            GGML_ASSERT(n_mats == 1 && n_used == 1);
+            gate_w = ggml_view_3d(ctx, gate_w, k, m, 1, gate_w->nb[1], 0, 0);
+            up_w   = ggml_view_3d(ctx, up_w, k, m, 1, up_w->nb[1], 0, 0);
+        }
+        ggml_tensor * g = moe_mul_mat(ctx, gate_w, x, ids, scale);
+        if (bias) {
+            g = ggml_add_id(ctx, g, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n_mats), ids);
+        }
+        ggml_tensor * u = nullptr;
+        if (extra == 4) {
+            GGML_ASSERT(n_used == n_mats && n == 1 && !bias);
+            u = ggml_mul_mat_id_ext(ctx, up_w, x, ids, g, nullptr);
+        } else {
+            u = moe_mul_mat(ctx, up_w, x, ids, scale);
+        }
+        if (bias) {
+            u = ggml_add_id(ctx, u, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n_mats), ids);
+        }
+        ggml_tensor * out = moe_glu(ctx, g, u, glu);
+        if (extra == 1) {
+            ggml_set_output(g);
+            verify = { g, out };
+        }
+        if (extra == 3) {
+            if (mode == MODE_TEST) {
+                ggml_build_forward_order(gf, out);
+            }
+            return g;
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_moe_tensors(ctx, n_mats);
+        if (extra == 5) {
+            const int32_t skip = -1;
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "ids"), &skip, 0, sizeof(skip));
+        }
+    }
+};
+
 // GGML_OP_GATED_LINEAR_ATTN
 struct test_gla : public test_case {
     const ggml_type type;
@@ -9305,6 +9473,81 @@ struct test_moe_reduce : public test_case {
         }
         ggml_set_name(out, "moe_reduce");
         return out;
+    }
+};
+
+// The MoE down projection and expert sum as llama-graph builds them.
+struct test_moe_down_sum : public test_case {
+    const ggml_type type;
+    const int n_mats, n_used;
+    const int64_t m, k;
+    const int bias;     // per-expert biases (ADD_ID) before the routing weights, as in gpt-oss: 1 a bias tensor, 2 the projection itself
+    const int64_t n;    // tokens
+    const int scale;    // weight scales, see moe_mul_mat
+    const int w_layout; // the routing weights: 0 is [1, n_used, n], 1 is [2, n_used/2, n] (broadcast), 2 is a view at byte offset 4
+
+    std::string vars() override {
+        return VARS_TO_STR9(type, n_mats, n_used, m, k, bias, n, scale, w_layout);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_DOWN_SUM";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_moe_down_sum(ggml_type type = GGML_TYPE_Q4_K, int n_mats = 32, int n_used = 8, int64_t m = 256, int64_t k = 512,
+                      int bias = 0, int64_t n = 1, int scale = 0, int w_layout = 0)
+        : type(type), n_mats(n_mats), n_used(n_used), m(m), k(k), bias(bias), n(n), scale(scale), w_layout(w_layout) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a   = ggml_new_tensor_3d(ctx, type, k, m, n_mats);
+        ggml_tensor * act = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_used, n);
+        // With several tokens, the ids are the first n_used of each token's row, like llama.cpp's view of the top-k result.
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n > 1 ? n_mats : n_used, n);
+        ggml_set_name(ids, "ids");
+        if (n > 1) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+        }
+        ggml_tensor * w = nullptr;
+        if (w_layout == 1) {
+            w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, n_used / 2, n);
+        } else if (w_layout == 2) {
+            ggml_tensor * w_all = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_used * n + 1);
+            w = ggml_view_3d(ctx, w_all, 1, n_used, n, sizeof(float), n_used * sizeof(float), sizeof(float));
+        } else {
+            w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
+        }
+        ggml_tensor * mm = moe_mul_mat(ctx, a, act, ids, scale);
+        if (bias) {
+            GGML_ASSERT(bias == 1 || (n_used == n_mats && n == 1));
+            mm = ggml_add_id(ctx, mm, bias == 2 ? mm : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n_mats), ids);
+        }
+        ggml_tensor * experts = ggml_mul(ctx, mm, w);
+        std::vector<ggml_tensor *> views(n_used);
+        for (int e = 0; e < n_used; ++e) {
+            views[e] = ggml_view_2d(ctx, experts, m, n, experts->nb[2], e * experts->nb[1]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, views[e]);
+            }
+        }
+        ggml_tensor * out = views[0];
+        for (int e = 1; e < n_used; ++e) {
+            out = ggml_add(ctx, out, views[e]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, out);
+            }
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_moe_tensors(ctx, n_mats);
     }
 };
 
@@ -15604,6 +15847,72 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, h, s, 37, 1, 1, false, false, false, false, false, false, /*g_min=*/-0.05f));
             test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, h, s, 37, 1, 1, false, true,  false, false, false, false, /*g_min=*/-0.05f));
         }
+    }
+
+    // The fused MoE kernels. First the cases they must not take: a gate that is a graph output, a merged gate view with
+    // another reader, routing weights that broadcast or are misaligned, a gate+up dispatch over the workgroup count limit of
+    // some devices, a gate+up chain of which only the gate is computed, and chains that read one of their intermediates other
+    // than through the pattern's edges (the gate as the up projection's weight scale, the down projection as its own
+    // experts' biases).
+    test_cases.emplace_back(new test_moe_gate_up(GGML_TYPE_Q4_0, 16, 4, 64, 1, 512, false, false, GGML_GLU_OP_SWIGLU, 0, 1));
+    test_cases.emplace_back(new test_moe_gate_up(GGML_TYPE_Q4_0, 16, 4, 64, 1, 512, true, false, GGML_GLU_OP_SWIGLU, 0, 2));
+    test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 4, 64, 512, 0, 1, 0, 1));
+    test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 4, 64, 512, 0, 1, 0, 2));
+    test_cases.emplace_back(new test_moe_gate_up(GGML_TYPE_F32, 8, 8, 32768, 1, 8));
+    test_cases.emplace_back(new test_moe_gate_up(GGML_TYPE_Q4_0, 16, 4, 64, 1, 512, false, false, GGML_GLU_OP_SWIGLU, 0, 3));
+    test_cases.emplace_back(new test_moe_gate_up(GGML_TYPE_Q4_0, 16, 4, 64, 1, 512, true, false, GGML_GLU_OP_SWIGLU, 0, 3));
+    test_cases.emplace_back(new test_moe_gate_up(GGML_TYPE_Q4_0, 16, 4, 64, 1, 512, false, true, GGML_GLU_OP_SWIGLU_OAI, 0, 3));
+    test_cases.emplace_back(new test_moe_gate_up(GGML_TYPE_F32, 4, 4, 64, 1, 512, false, false, GGML_GLU_OP_SWIGLU, 3, 4));
+    test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_F32, 4, 4, 64, 512, 2));
+    // One expert whose weights have a stride of 0 between experts, with a skipped slot.
+    test_cases.emplace_back(new test_moe_gate_up(GGML_TYPE_F32, 1, 1, 32, 2, 128, false, false, GGML_GLU_OP_SWIGLU, 0, 5));
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
+                           GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+                           GGML_TYPE_Q6_K, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+                           GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4,
+                           GGML_TYPE_F8_E4M3}) {
+        test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, 1, 512));
+        test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, 1, 768));
+        test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, 1, 1024));
+        test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, 1, 512, true));
+        test_cases.emplace_back(new test_moe_gate_up(type, 0, 1, 64, 1, 1024));
+        test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, 1, 512, false, true, GGML_GLU_OP_SWIGLU_OAI));
+        test_cases.emplace_back(new test_moe_down_sum(type, 16, 8, 64, 512));
+        test_cases.emplace_back(new test_moe_down_sum(type, 16, 4, 128, 512));
+        test_cases.emplace_back(new test_moe_down_sum(type, 16, 6, 64, 768));
+        test_cases.emplace_back(new test_moe_down_sum(type, 16, 4, 64, 512, 1));
+        // Every GLU op, and the merged, biased and dense forms with GLU ops other than swiglu.
+        for (ggml_glu_op glu : { GGML_GLU_OP_REGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_GEGLU_ERF, GGML_GLU_OP_GEGLU_QUICK, GGML_GLU_OP_SWIGLU_CLAMP }) {
+            test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, 1, 512, false, false, glu));
+        }
+        test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, 2, 512, true, false, GGML_GLU_OP_GEGLU));
+        test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, 1, 512, false, true, GGML_GLU_OP_SWIGLU_CLAMP));
+        test_cases.emplace_back(new test_moe_gate_up(type, 0, 1, 64, 1, 1024, false, false, GGML_GLU_OP_GEGLU_ERF));
+        // A few tokens, as with parallel sequences or draft tokens. The dense gate+up stays at one token.
+        for (int64_t n : { 2, 5, 8 }) {
+            test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, n, 512));
+            test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, n, 512, true));
+            test_cases.emplace_back(new test_moe_gate_up(type, 0, 1, 64, n, 1024));
+            test_cases.emplace_back(new test_moe_down_sum(type, 16, 6, 64, 512, 0, n));
+        }
+        test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, 3, 512, false, true, GGML_GLU_OP_SWIGLU_OAI));
+        test_cases.emplace_back(new test_moe_down_sum(type, 16, 4, 64, 512, 1, 3));
+        if (ggml_blck_size(type) <= 64) {
+            // K is a multiple of the block size but not of 256, so the last step of a row is partial.
+            test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, 1, 448));
+            test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, 1, 448, false, true, GGML_GLU_OP_SWIGLU_OAI));
+            test_cases.emplace_back(new test_moe_down_sum(type, 16, 6, 64, 1856));
+        }
+        // Weight scales (see moe_mul_mat): one value, one per expert (per row for the dense FFN), and one per row and expert.
+        for (int scale : { 1, 2, 3 }) {
+            test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, 1, 512, false, false, GGML_GLU_OP_SWIGLU, scale));
+            test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, 2, 512, true, false, GGML_GLU_OP_SWIGLU, scale));
+            test_cases.emplace_back(new test_moe_gate_up(type, 16, 4, 64, 1, 512, false, true, GGML_GLU_OP_SWIGLU_OAI, scale));
+            test_cases.emplace_back(new test_moe_down_sum(type, 16, 6, 64, 512, 0, 1, scale));
+            test_cases.emplace_back(new test_moe_down_sum(type, 16, 4, 64, 512, 1, 3, scale));
+        }
+        test_cases.emplace_back(new test_moe_gate_up(type, 0, 1, 64, 1, 1024, false, false, GGML_GLU_OP_SWIGLU, 1));
+        test_cases.emplace_back(new test_moe_gate_up(type, 0, 1, 64, 1, 1024, false, false, GGML_GLU_OP_SWIGLU, 2));
     }
 
     // gdn + cache cpy fusion

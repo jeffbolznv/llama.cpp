@@ -193,20 +193,7 @@ static constexpr vk::DeviceQueueCreateFlagBits eInternallySynchronizedKHR = vk::
 
 static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
-// mul_mat_vec_moe.comp
-struct vk_moe_vec_key {
-    ggml_type type;
-    uint32_t K;
-    uint32_t sum_slots; // > 0 for MOE_DOWN_SUM
-    int32_t glu;        // >= 0 for MOE_GATE_UP
-    bool bias;
-
-    bool operator<(const vk_moe_vec_key & o) const {
-        return std::tie(type, K, sum_slots, glu, bias) < std::tie(o.type, o.K, o.sum_slots, o.glu, o.bias);
-    }
-};
-
-// The fused MoE kernels (mul_mat_vec_moe.comp), see ggml_vk_moe_pattern.
+// The fused MoE expert ops, which the MoE modes of the mat-vec shaders run, see ggml_vk_moe_pattern.
 enum vk_moe_fusion {
     VK_MOE_NONE,
     VK_MOE_GATE_UP,
@@ -925,10 +912,9 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
-    // TEMP prototype: the gate+up+GLU mode of the generic mat-vec shader.
+    // The MoE modes of the mat-vec shaders: gate+up+GLU, and the down projection with the expert sum, by number of expert slots.
     vk_pipeline pipeline_dequant_mul_mat_vec_glu_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_glu_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
-    // TEMP prototype: the down projection and expert sum mode, indexed by the number of expert slots.
     vk_pipeline pipeline_dequant_mul_mat_vec_id_sum_f32[GGML_TYPE_COUNT][VK_MAT_VEC_SUM_MAX_SLOTS + 1];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
@@ -1091,7 +1077,6 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_f32;
     vk_pipeline pipeline_ssm_conv_silu_f32;
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
-    std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];

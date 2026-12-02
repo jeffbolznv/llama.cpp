@@ -2068,66 +2068,6 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
     }
 }
 
-// The ROWS and NSG specialization constants of mul_mat_vec_moe.comp.
-struct vk_moe_vec_config {
-    uint32_t rows, nsg;
-};
-
-static vk_moe_vec_config ggml_vk_moe_vec_config(uint32_t sum_slots) {
-    if (sum_slots > 0) {
-        return { 2, sum_slots };
-    }
-    return { 1, 8 };
-}
-
-// Every type with a dequantize4 has a MoE kernel, which leaves out the ternary types.
-static bool ggml_vk_moe_vec_spv(const vk_device & device, ggml_type type, size_t & len, const void *& data) {
-    GGML_UNUSED(device); // only used with the native fp4 shaders
-    switch (type) {
-        case GGML_TYPE_F32:     len = mul_mat_vec_moe_f32_f32_len;      data = mul_mat_vec_moe_f32_f32_data;      return true;
-        case GGML_TYPE_F16:     len = mul_mat_vec_moe_f16_f32_len;      data = mul_mat_vec_moe_f16_f32_data;      return true;
-        case GGML_TYPE_BF16:    len = mul_mat_vec_moe_bf16_f32_len;     data = mul_mat_vec_moe_bf16_f32_data;     return true;
-        case GGML_TYPE_F8_E4M3: len = mul_mat_vec_moe_f8_e4m3_f32_len;  data = mul_mat_vec_moe_f8_e4m3_f32_data;  return true;
-        case GGML_TYPE_Q1_0:    len = mul_mat_vec_moe_q1_0_f32_len;     data = mul_mat_vec_moe_q1_0_f32_data;     return true;
-        case GGML_TYPE_Q2_0:    len = mul_mat_vec_moe_q2_0_f32_len;     data = mul_mat_vec_moe_q2_0_f32_data;     return true;
-        case GGML_TYPE_Q4_0:    len = mul_mat_vec_moe_q4_0_f32_len;     data = mul_mat_vec_moe_q4_0_f32_data;     return true;
-        case GGML_TYPE_Q4_1:    len = mul_mat_vec_moe_q4_1_f32_len;     data = mul_mat_vec_moe_q4_1_f32_data;     return true;
-        case GGML_TYPE_Q5_0:    len = mul_mat_vec_moe_q5_0_f32_len;     data = mul_mat_vec_moe_q5_0_f32_data;     return true;
-        case GGML_TYPE_Q5_1:    len = mul_mat_vec_moe_q5_1_f32_len;     data = mul_mat_vec_moe_q5_1_f32_data;     return true;
-        case GGML_TYPE_Q8_0:    len = mul_mat_vec_moe_q8_0_f32_len;     data = mul_mat_vec_moe_q8_0_f32_data;     return true;
-        case GGML_TYPE_Q2_K:    len = mul_mat_vec_moe_q2_k_f32_len;     data = mul_mat_vec_moe_q2_k_f32_data;     return true;
-        case GGML_TYPE_Q3_K:    len = mul_mat_vec_moe_q3_k_f32_len;     data = mul_mat_vec_moe_q3_k_f32_data;     return true;
-        case GGML_TYPE_Q4_K:    len = mul_mat_vec_moe_q4_k_f32_len;     data = mul_mat_vec_moe_q4_k_f32_data;     return true;
-        case GGML_TYPE_Q5_K:    len = mul_mat_vec_moe_q5_k_f32_len;     data = mul_mat_vec_moe_q5_k_f32_data;     return true;
-        case GGML_TYPE_Q6_K:    len = mul_mat_vec_moe_q6_k_f32_len;     data = mul_mat_vec_moe_q6_k_f32_data;     return true;
-        case GGML_TYPE_IQ1_S:   len = mul_mat_vec_moe_iq1_s_f32_len;    data = mul_mat_vec_moe_iq1_s_f32_data;    return true;
-        case GGML_TYPE_IQ1_M:   len = mul_mat_vec_moe_iq1_m_f32_len;    data = mul_mat_vec_moe_iq1_m_f32_data;    return true;
-        case GGML_TYPE_IQ2_XXS: len = mul_mat_vec_moe_iq2_xxs_f32_len;  data = mul_mat_vec_moe_iq2_xxs_f32_data;  return true;
-        case GGML_TYPE_IQ2_XS:  len = mul_mat_vec_moe_iq2_xs_f32_len;   data = mul_mat_vec_moe_iq2_xs_f32_data;   return true;
-        case GGML_TYPE_IQ2_S:   len = mul_mat_vec_moe_iq2_s_f32_len;    data = mul_mat_vec_moe_iq2_s_f32_data;    return true;
-        case GGML_TYPE_IQ3_XXS: len = mul_mat_vec_moe_iq3_xxs_f32_len;  data = mul_mat_vec_moe_iq3_xxs_f32_data;  return true;
-        case GGML_TYPE_IQ3_S:   len = mul_mat_vec_moe_iq3_s_f32_len;    data = mul_mat_vec_moe_iq3_s_f32_data;    return true;
-        case GGML_TYPE_IQ4_XS:  len = mul_mat_vec_moe_iq4_xs_f32_len;   data = mul_mat_vec_moe_iq4_xs_f32_data;   return true;
-        case GGML_TYPE_IQ4_NL:  len = mul_mat_vec_moe_iq4_nl_f32_len;   data = mul_mat_vec_moe_iq4_nl_f32_data;   return true;
-        case GGML_TYPE_MXFP4:
-#if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
-            if (device->ocp_fp4) {
-                len = mul_mat_vec_moe_mxfp4_f32_ocp_len; data = mul_mat_vec_moe_mxfp4_f32_ocp_data; return true;
-            }
-#endif
-            len = mul_mat_vec_moe_mxfp4_f32_len; data = mul_mat_vec_moe_mxfp4_f32_data; return true;
-        case GGML_TYPE_NVFP4:
-#if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
-            if (device->ocp_fp4) {
-                len = mul_mat_vec_moe_nvfp4_f32_ocp_len; data = mul_mat_vec_moe_nvfp4_f32_ocp_data; return true;
-            }
-#endif
-            len = mul_mat_vec_moe_nvfp4_f32_len; data = mul_mat_vec_moe_nvfp4_f32_data; return true;
-        default:
-            return false;
-    }
-}
-
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
@@ -3669,7 +3609,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_NVFP4],   "mul_mat_vec_id_nvfp4_f32",   OCP_DMMV_LEN(arr_dmmv_id_nvfp4_f32_f32, reduc16), OCP_DMMV_DATA(arr_dmmv_id_nvfp4_f32_f32, reduc16), "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_F8_E4M3],   "mul_mat_vec_id_f8_e4m3_f32",   arr_dmmv_id_f8_e4m3_f32_f32_len[reduc16], arr_dmmv_id_f8_e4m3_f32_f32_data[reduc16], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
 
-        // TEMP prototype: the MoE modes of the mat-vec shaders (GGML_VK_MOE_ALT=1). The gate+up+GLU pipelines compute one row
+        // The MoE modes of the mat-vec shaders (see ggml_vk_moe_gate_up and ggml_vk_moe_down_sum). The gate+up+GLU pipelines compute one row
         // of the gate and one of the up projection per workgroup (NUM_ROWS 2). The down projection and expert sum pipelines
         // have one subgroup per expert slot and one row per workgroup, for 1 to VK_MAT_VEC_SUM_MAX_SLOTS slots.
         {
@@ -4582,24 +4522,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_f32,           "ssm_conv_f32",           ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_silu_f32,      "ssm_conv_silu_f32",      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_bias_silu_f32, "ssm_conv_bias_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 1, 1}, 1);
-    // The MoE kernels (mul_mat_vec_moe.comp) are created on demand, see ggml_vk_moe_vec_pipeline.
-    for (auto & moe : device->pipeline_moe_vec) {
-        const vk_moe_vec_key & key = moe.first;
-        const ggml_type type = key.type;
-        size_t len = 0;
-        const void * data = nullptr;
-        GGML_ASSERT(ggml_vk_moe_vec_spv(device, type, len, data));
-        const uint32_t sg = device->subgroup_size;
-        const vk_moe_vec_config c = ggml_vk_moe_vec_config(key.sum_slots);
-        const std::string name = std::string("mul_mat_vec_moe_") + ggml_type_name(type) + "_k" + std::to_string(key.K) +
-                                 (key.glu >= 0 ? std::string("_") + ggml_glu_op_name((ggml_glu_op)key.glu) : "") +
-                                 (key.sum_slots ? "_sum" + std::to_string(key.sum_slots) : "") + (key.bias ? "_bias" : "");
-        const uint32_t sum = key.sum_slots > 0 ? 1 : 0;
-        const uint32_t glu = key.glu >= 0 ? (uint32_t)key.glu : 0;
-        ggml_vk_create_pipeline2(device, moe.second, name, len, data, "main", 10, sizeof(vk_op_moe_vec_push_constants), {1, 1, 1},
-                                 {key.K, sg, c.nsg, sg * c.nsg, c.rows, key.bias ? 1u : 0u, sum, glu},
-                                 1, true, true, sg);
-    }
 
     ggml_vk_create_pipeline(device, device->pipeline_opt_step_adamw_f32, "opt_step_adamw_f32", opt_step_adamw_f32_len, opt_step_adamw_f32_data, "main", 5, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
 
@@ -9054,13 +8976,13 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 // graph_compute.
 #define VK_MAX_FUSED_NODES 31
 
-// The kernel has no 64-bit indexing variant, so each tensor it binds (the chain's inputs and its last node) must fit in
-// maxStorageBufferRange, together with the misalignment that its binding starts with.
+// The MoE modes of the mat-vec shaders have no 64-bit indexing variant, and their bindings need aligned offsets, so each
+// tensor they bind (the chain's inputs and its last node) must be aligned and fit in maxStorageBufferRange.
 static bool ggml_vk_moe_bindings_fit(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, int n) {
     const size_t limit = ctx->device->properties.limits.maxStorageBufferRange;
     const auto fits = [ctx, limit](const ggml_tensor * t) {
         const size_t size = ggml_nbytes(t);
-        return size != 0 && get_misalign_bytes(ctx, t) + size <= limit;
+        return size != 0 && size <= limit && get_misalign_bytes(ctx, t) == 0;
     };
     const auto begin = cgraph->nodes + node_idx;
     const auto end = begin + n + 1;
@@ -9086,90 +9008,54 @@ static bool ggml_vk_moe_bias_ok(const ggml_tensor * add_id) {
 static constexpr int64_t VK_MOE_SUM_MAX_TOKENS = 8;
 static constexpr int64_t VK_MOE_GATE_UP_MAX_TOKENS = 2;
 
-static bool ggml_vk_moe_vec_supported(const ggml_backend_vk_context * ctx, const ggml_tensor * mm) {
+// The layouts that the MoE modes of the mat-vec shaders read.
+static bool ggml_vk_moe_vec_supported(const ggml_tensor * mm) {
     const ggml_tensor * a = mm->src[0];
     const ggml_tensor * b = mm->src[1];
     const ggml_tensor * ids = mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2] : nullptr;
-    size_t len;
-    const void * data;
-    if (!ggml_vk_moe_vec_spv(ctx->device, a->type, len, data)) {
-        return false;
-    }
-    // The q4_K and q6_K code gives each block 16 lanes, so it needs subgroups of at least 16.
-    if ((a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q6_K) && ctx->device->subgroup_size < 16) {
-        return false;
-    }
     // MUL_MAT_ID: each token's expert ids are a row of their own (they may be a view of the top-k result), and there is
     // one activation row per token or per expert slot. MUL_MAT is only used for the gate and up of a dense FFN.
     bool rows_ok;
     if (ids) {
         rows_ok = ids->ne[1] <= VK_MOE_SUM_MAX_TOKENS &&
                   ids->nb[0] == sizeof(int32_t) &&
-                  get_misalign_bytes(ctx, ids) == 0 &&
                   (b->ne[1] == 1 || b->ne[1] == ids->ne[0]);
     } else {
         rows_ok = ggml_nrows(b) == 1 &&
                   ggml_is_matrix(a);
     }
-    // An activation scale can be ignored, because the kernel doesn't quantize the activations.
+    // An activation scale can be ignored, because the shaders don't quantize the activations.
     const ggml_tensor * scale = ggml_get_src_scale(mm, 0);
-    const int64_t K = a->ne[0];
-    // Each lane of a subgroup sums its own columns of the dot products, so the subgroups must be full.
-    return ctx->device->subgroup_arithmetic &&
-           ctx->device->subgroup_require_full_support &&
-           rows_ok &&
+    return rows_ok &&
            ggml_is_contiguous(a) &&
-           (!scale || ggml_is_contiguous(scale)) &&
+           (!scale || ggml_vk_mat_vec_folds_weight_scale(scale)) &&
            ggml_is_contiguous(b) &&
-           b->type == GGML_TYPE_F32 &&
-           get_misalign_bytes(ctx, b) == 0 &&
-           K % 8 == 0 &&
-           K % ggml_blck_size(a->type) == 0 &&
-           K <= 16384; // the shader unrolls the loop over K, so this bounds the code size
+           b->type == GGML_TYPE_F32;
 }
 
-// Whether the dispatch of a kernel with M rows per expert and n_used expert slots fits the device's limits on the workgroup
-// size and count, sized as ggml_vk_moe_gate_up and ggml_vk_moe_down_sum size it.
-static bool ggml_vk_moe_dispatch_fits(const vk_device & device, uint32_t sum_slots, uint64_t M, uint64_t n_used) {
-    const vk_moe_vec_config c = ggml_vk_moe_vec_config(sum_slots);
-    const uint64_t size = (uint64_t)device->subgroup_size * c.nsg;
-    // gate+up has a subgroup for every ROWS gate rows of an expert, and one for the up rows. The sum has a workgroup for
-    // every ROWS rows.
-    const uint64_t n_workgroups = sum_slots > 0 ? M / c.rows : CEIL_DIV(2 * n_used * M / c.rows, (uint64_t)c.nsg);
-    return M % c.rows == 0 &&
-           size <= device->properties.limits.maxComputeWorkGroupInvocations &&
-           size <= device->properties.limits.maxComputeWorkGroupSize[0] &&
-           n_workgroups <= device->properties.limits.maxComputeWorkGroupCount[0];
-}
-
-// Returns the binding for t, and sets offset to t's position in it, in elements (blocks for quantized weights). Without t,
-// it returns `unused`, so that every binding has a valid descriptor, and sets offset to UINT32_MAX.
-static vk_subbuffer ggml_vk_moe_subbuffer(const ggml_backend_vk_context * ctx, const ggml_tensor * t, uint32_t & offset,
-                                        const vk_subbuffer & unused) {
-    if (!t) {
-        offset = UINT32_MAX;
-        return unused;
-    }
-    const vk_subbuffer buf = ggml_vk_tensor_subbuffer(ctx, t, true);
-    offset = (ggml_vk_tensor_buffer_offset(ctx, t) - buf.offset) / ggml_type_size(t->type);
-    return buf;
-}
-
-// ggml_vk_load_shaders creates the pipeline the first time it is requested. The device's contexts and the shader loading
-// thread share the map, so it is only used under compile_mutex. The lock is released before
-// ggml_pipeline_request_descriptor_sets, which can take it too.
-static vk_pipeline ggml_vk_moe_vec_pipeline(ggml_backend_vk_context * ctx, const vk_moe_vec_key & key) {
-    vk_pipeline pipeline;
-    {
-        std::lock_guard<std::mutex> guard(ctx->device->compile_mutex);
-        vk_pipeline & slot = ctx->device->pipeline_moe_vec[key];
-        if (!slot) {
-            slot = std::make_shared<vk_pipeline_struct>();
+// The gate+up+GLU mode's pipeline for mm (the gate), with the workgroup size of the regular mat-vec, or none for its type.
+static vk_pipeline ggml_vk_moe_gate_up_pipeline(const ggml_backend_vk_context * ctx, const ggml_tensor * mm) {
+    const ggml_tensor * a = mm->src[0];
+    const uint32_t m = (uint32_t)a->ne[1];
+    const uint32_t k = (uint32_t)a->ne[0];
+    uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+    if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+        if (a->type == GGML_TYPE_Q6_K ? (m < 4096 && k >= 1024) : (m <= 8192 && k >= 1024)) {
+            dmmv_wg = DMMV_WG_SIZE_LARGE;
         }
-        pipeline = slot;
     }
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-    return pipeline;
+    return mm->op == GGML_OP_MUL_MAT_ID ? ctx->device->pipeline_dequant_mul_mat_vec_id_glu_f32[dmmv_wg][a->type]
+                                        : ctx->device->pipeline_dequant_mul_mat_vec_glu_f32[dmmv_wg][a->type];
+}
+
+// The down projection and expert sum mode's pipeline for mm (the down projection), with one subgroup per expert slot, or
+// none for its type or number of slots.
+static vk_pipeline ggml_vk_moe_down_sum_pipeline(const ggml_backend_vk_context * ctx, const ggml_tensor * mm) {
+    const int64_t n_used = mm->src[2]->ne[0];
+    if (n_used < 1 || n_used > VK_MAT_VEC_SUM_MAX_SLOTS) {
+        return nullptr;
+    }
+    return ctx->device->pipeline_dequant_mul_mat_vec_id_sum_f32[mm->src[0]->type][n_used];
 }
 
 // The number of sources of nodes node_idx + 1 .. node_idx + n that are nodes of the chain. The dispatch only writes the
@@ -9313,7 +9199,7 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
     // The dispatch writes the last node as one contiguous output with an aligned offset. (An in-place ADD of the expert
     // views would make it a strided view.) The fused ops make f32 tensors with their inputs' shapes, so the nodes after mm
     // need few shape checks.
-    if (!ggml_vk_moe_vec_supported(ctx, mm) ||
+    if (!ggml_vk_moe_vec_supported(mm) ||
         !ggml_is_contiguous(last) ||
         get_misalign_bytes(ctx, last) != 0 ||
         !ggml_vk_moe_bindings_fit(ctx, cgraph, node_idx, n)) {
@@ -9324,7 +9210,7 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
         const ggml_tensor * up = cgraph->nodes[node_idx + (bias ? 2 : 1)];
         const ggml_tensor * sg = ggml_get_src_scale(mm, 0);
         const ggml_tensor * su = ggml_get_src_scale(up, 0);
-        // The MoE kernels dequantize the weights to float. Gate and up stay on the int8 dot product shaders (MMVQ) where
+        // The gate+up+GLU mode dequantizes the weights to float. Gate and up stay on the int8 dot product shaders (MMVQ) where
         // the regular mat-vec for one token uses them, which on NVIDIA are the very small quants: for Qwen3-30B-A3B Q2_K
         // on an RTX 4070 that was 9% faster. AMD and Intel use MMVQ for most types when K >= 2048, so this fusion mostly
         // doesn't run there yet. The down projection with the expert sum doesn't check this, because it stayed faster
@@ -9339,14 +9225,15 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
         // regular mat-vecs on an RTX 5090 (Llama-3-8B by 7%, Qwen3-8B by 4%), while the Qwen3.5/3.6 shared experts gained
         // 5%. Gate and up need the same weight type and shape (one shader runs both), and the same weight scale layout.
         return (mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2]->ne[1] <= VK_MOE_GATE_UP_MAX_TOKENS : mm->src[0]->ne[1] <= mm->src[0]->ne[0]) &&
-               ggml_vk_moe_vec_supported(ctx, up) &&
+               ggml_vk_moe_gate_up_pipeline(ctx, mm) != nullptr &&
+               mm->ne[0] <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
+               ggml_vk_moe_vec_supported(up) &&
                up->src[0]->type == mm->src[0]->type &&
                ggml_are_same_shape(up->src[0], mm->src[0]) &&
                (sg == nullptr) == (su == nullptr) &&
                (!sg || ggml_are_same_shape(sg, su)) &&
                (!bias || ggml_vk_moe_bias_ok(cgraph->nodes[node_idx + 1])) &&
-               (!bias || ggml_vk_moe_bias_ok(cgraph->nodes[node_idx + 3])) &&
-               ggml_vk_moe_dispatch_fits(ctx->device, 0, mm->ne[0], mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2]->ne[0] : 1);
+               (!bias || ggml_vk_moe_bias_ok(cgraph->nodes[node_idx + 3]));
     }
     // MOE_DOWN_SUM
     const ggml_tensor * ids = mm->src[2];
@@ -9354,7 +9241,9 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
     const int64_t M = mm->ne[0];
     if (ds.n_used != ids->ne[0] ||
         mm->src[1]->ne[1] != ds.n_used ||
-        !ggml_vk_moe_dispatch_fits(ctx->device, ds.n_used, M, ds.n_used) ||
+        ggml_vk_moe_down_sum_pipeline(ctx, mm) == nullptr ||
+        M > ctx->device->properties.limits.maxComputeWorkGroupCount[0] ||
+        32 * ds.n_used > ctx->device->properties.limits.maxComputeWorkGroupInvocations ||
         (ds.add_id && !ggml_vk_moe_bias_ok(ds.add_id))) {
         return false;
     }
@@ -9384,64 +9273,24 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
     return n_tok <= VK_MOE_SUM_MAX_TOKENS;
 }
 
-// The blocks between the weight matrices of consecutive experts. The weights are contiguous, so this is the size of one
-// matrix. nb[2] can differ when there is one expert: a view can give it any stride there, even 0, which the kernel takes
-// for a dense MUL_MAT without ids.
-static uint32_t ggml_vk_moe_expert_stride(const ggml_tensor * a) {
-    return (uint32_t)(a->ne[1] * (a->ne[0] / ggml_blck_size(a->type)));
-}
-
-// Weight scale layout in mul_mat_vec_moe.comp: expert * stride + row * per_row, as in the CPU backend.
-static const ggml_tensor * ggml_vk_moe_vec_scale(const ggml_tensor * mm, uint32_t & stride, uint32_t & per_row) {
-    const ggml_tensor * scale = ggml_get_src_scale(mm, 0);
-    const ggml_tensor * a = mm->src[0];
-    stride = 0;
-    per_row = 0;
-    if (!scale) {
-        return nullptr;
-    }
-    if (mm->op == GGML_OP_MUL_MAT) {
-        per_row = scale->ne[0] > 1 ? 1 : 0;   // one per row, or one value
-    } else if (scale->ne[0] == a->ne[1] && scale->ne[1] == a->ne[2]) {
-        per_row = 1;                           // one per row and expert
-        stride = (uint32_t)(scale->nb[1] / sizeof(float));
-    } else if (ggml_nelements(scale) == a->ne[2]) {
-        stride = 1;                            // one per expert
-    }
-    return scale;
-}
-
-// TEMP prototype (GGML_VK_MOE_ALT=1): the down projection and expert sum in the regular MUL_MAT_ID mat-vec shaders, with
-// one subgroup per expert slot, instead of the MoE kernel.
-static vk_pipeline ggml_vk_mat_vec_sum_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * mm) {
-    static const bool alt = getenv("GGML_VK_MOE_ALT") != nullptr;
-    const ggml_tensor * a = mm->src[0];
-    const ggml_tensor * b = mm->src[1];
-    const int64_t n_used = mm->src[2]->ne[0];
-    if (!alt || n_used > VK_MAT_VEC_SUM_MAX_SLOTS) {
-        return nullptr;
-    }
-    vk_pipeline pipeline = ctx->device->pipeline_dequant_mul_mat_vec_id_sum_f32[a->type][n_used];
-    const ggml_tensor * scale = ggml_get_src_scale(mm, 0);
-    if (!pipeline ||
-        a->ne[1] % pipeline->wg_denoms[0] != 0 ||
-        b->type != GGML_TYPE_F32 ||
-        b->nb[0] != sizeof(float) ||
-        b->ne[1] != n_used ||
-        (scale && !ggml_vk_mat_vec_folds_weight_scale(scale))) {
-        return nullptr;
-    }
-    return pipeline;
-}
-
-static void ggml_vk_mat_vec_sum(ggml_backend_vk_context * ctx, vk_context & subctx, vk_pipeline pipeline, const ggml_tensor * mm,
-                                const ggml_tensor * bias, const ggml_tensor * w, const ggml_tensor * dst) {
+// Each workgroup computes one output row of one token, with one subgroup per expert slot (see sum_slots in
+// mul_mat_vec_base.glsl). One dispatch per token.
+static void ggml_vk_moe_down_sum(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph, int node_idx) {
+    vk_moe_down_sum ds;
+    const bool found = ggml_vk_moe_down_sum_nodes(cgraph, node_idx, ds);
+    GGML_ASSERT(found && ds.n == ctx->num_additional_fused_ops);
+    const ggml_tensor * mm = cgraph->nodes[node_idx];
+    const ggml_tensor * dst = cgraph->nodes[node_idx + ds.n];
     const ggml_tensor * a = mm->src[0];
     const ggml_tensor * b = mm->src[1];
     const ggml_tensor * ids = mm->src[2];
+    const ggml_tensor * bias = ds.add_id ? ds.add_id->src[1] : nullptr;
+    // the routing weights
+    const ggml_tensor * w = ds.mul->src[1];
     const uint32_t K = (uint32_t)a->ne[0];
     const uint32_t M = (uint32_t)a->ne[1];
     const uint32_t n_tok = (uint32_t)ids->ne[1];
+    vk_pipeline pipeline = ggml_vk_moe_down_sum_pipeline(ctx, mm);
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, n_tok);
 
     uint32_t fusion_flags = 0;
@@ -9479,112 +9328,47 @@ static void ggml_vk_mat_vec_sum(ggml_backend_vk_context * ctx, vk_context & subc
     }
 }
 
-// Each workgroup computes ROWS output rows of one token, with one subgroup per expert slot.
-static void ggml_vk_moe_down_sum(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph, int node_idx) {
-    vk_moe_down_sum ds;
-    const bool found = ggml_vk_moe_down_sum_nodes(cgraph, node_idx, ds);
-    GGML_ASSERT(found && ds.n == ctx->num_additional_fused_ops);
-    const ggml_tensor * mm = cgraph->nodes[node_idx];
-    const ggml_tensor * dst = cgraph->nodes[node_idx + ds.n];
-    const ggml_tensor * a = mm->src[0];
-    const ggml_tensor * b = mm->src[1];
-    const ggml_tensor * ids = mm->src[2];
-    const ggml_tensor * add_id = ds.add_id;
-    // the routing weights
-    const ggml_tensor * w = ds.mul->src[1];
-
-    if (vk_pipeline sum_pipeline = ggml_vk_mat_vec_sum_pipeline(ctx, mm)) {
-        ggml_vk_mat_vec_sum(ctx, subctx, sum_pipeline, mm, add_id ? add_id->src[1] : nullptr, w, dst);
-        return;
+// One dispatch per token. A workgroup computes one row of the gate and the same row of the up projection, and writes their
+// GLU (see store_glu in mul_mat_vec_base.glsl).
+static void ggml_vk_moe_gate_up(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * dst = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+    // Gate and up are the GLU's inputs.
+    const ggml_tensor * mm = dst->src[0];
+    const ggml_tensor * up = dst->src[1];
+    const ggml_tensor * bias_g = nullptr;
+    const ggml_tensor * bias_u = nullptr;
+    if (mm->op == GGML_OP_ADD_ID) {
+        bias_g = mm->src[1];
+        bias_u = up->src[1];
+        mm = mm->src[0];
+        up = up->src[0];
     }
-    if (getenv("GGML_VK_MOE_ALT_STRICT")) { // TEMP check
-        GGML_ABORT("down+sum fell back to the MoE kernel: %s n_used %d", ggml_type_name(mm->src[0]->type), (int)mm->src[2]->ne[0]);
-    }
-
-    vk_op_moe_vec_push_constants pc {};
-    pc.nb02 = ggml_vk_moe_expert_stride(a);
-    pc.M = (uint32_t)a->ne[1];
-    pc.nei0 = (uint32_t)ids->ne[0];
-    pc.nb11 = (uint32_t)(b->nb[1] / sizeof(float));
-    pc.nb12 = (uint32_t)(b->nb[2] / sizeof(float));
-    pc.nbi1 = (uint32_t)(ids->nb[1] / sizeof(int32_t));
-    pc.bias_stride = add_id ? (uint32_t)(add_id->src[1]->nb[1] / sizeof(float)) : 0;
-    const ggml_tensor * weight_scale = ggml_vk_moe_vec_scale(mm, pc.scale_stride, pc.scale_row);
-
-    const vk_moe_vec_key key = { a->type, (uint32_t)a->ne[0], pc.nei0, -1, add_id != nullptr };
-    const vk_moe_vec_config c = ggml_vk_moe_vec_config(key.sum_slots);
-    GGML_ASSERT(pc.M % c.rows == 0);
-    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, b);
-    const vk_subbuffer a_buf = ggml_vk_moe_subbuffer(ctx, a, pc.a_offset0, b_buf);
-    const vk_subbuffer bias_buf = ggml_vk_moe_subbuffer(ctx, add_id ? add_id->src[1] : nullptr, pc.bias_offset0, b_buf);
-    const vk_subbuffer scale_buf = ggml_vk_moe_subbuffer(ctx, weight_scale, pc.scale_offset0, b_buf);
-    vk_pipeline pipeline = ggml_vk_moe_vec_pipeline(ctx, key);
-    // The sum doesn't use the bindings of the up projection.
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        { b_buf, ggml_vk_tensor_subbuffer(ctx, ids), ggml_vk_tensor_subbuffer(ctx, dst), ggml_vk_tensor_subbuffer(ctx, w),
-          a_buf, a_buf, bias_buf, b_buf, scale_buf, b_buf },
-        pc, { pc.M / c.rows, (uint32_t)ids->ne[1], 1 });
-}
-
-// TEMP prototype (GGML_VK_MOE_ALT=1): gate+up+GLU in the regular mat-vec shaders, instead of the MoE kernel.
-static vk_pipeline ggml_vk_mat_vec_glu_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * mm) {
-    static const bool alt = getenv("GGML_VK_MOE_ALT") != nullptr;
-    if (!alt) {
-        return nullptr;
-    }
-    const ggml_tensor * a = mm->src[0];
-    const uint32_t m = (uint32_t)a->ne[1];
-    const uint32_t k = (uint32_t)a->ne[0];
-    // The workgroup size heuristic of the regular mat-vec.
-    uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
-    if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
-        if (a->type == GGML_TYPE_Q6_K ? (m < 4096 && k >= 1024) : (m <= 8192 && k >= 1024)) {
-            dmmv_wg = DMMV_WG_SIZE_LARGE;
-        }
-    }
-    return mm->op == GGML_OP_MUL_MAT_ID ? ctx->device->pipeline_dequant_mul_mat_vec_id_glu_f32[dmmv_wg][a->type]
-                                        : ctx->device->pipeline_dequant_mul_mat_vec_glu_f32[dmmv_wg][a->type];
-}
-
-static bool ggml_vk_mat_vec_glu_ok(ggml_backend_vk_context * ctx, const ggml_tensor * mm, const ggml_tensor * up) {
-    vk_pipeline pipeline = ggml_vk_mat_vec_glu_pipeline(ctx, mm);
-    const ggml_tensor * b = mm->src[1];
-    const ggml_tensor * sg = ggml_get_src_scale(mm, 0);
-    const ggml_tensor * su = ggml_get_src_scale(up, 0);
-    // A dense gate+up is for one token.
-    return pipeline &&
-           b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) &&
-           (mm->op == GGML_OP_MUL_MAT_ID || ggml_nrows(b) == 1) &&
-           (!sg || (ggml_vk_mat_vec_folds_weight_scale(sg) && ggml_vk_mat_vec_folds_weight_scale(su)));
-}
-
-// One dispatch per token. A workgroup computes one row of the gate and of the up projection, and writes their GLU.
-static void ggml_vk_mat_vec_glu(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * mm, const ggml_tensor * up,
-                                const ggml_tensor * bias_g, const ggml_tensor * bias_u, const ggml_tensor * dst) {
     const ggml_tensor * a = mm->src[0];
     const ggml_tensor * b = mm->src[1];
     const bool id = mm->op == GGML_OP_MUL_MAT_ID;
+    // A dense MUL_MAT has no ids, and its src[2] is the weight scale.
     const ggml_tensor * ids = id ? mm->src[2] : nullptr;
-    const uint32_t n_tok = id ? (uint32_t)ids->ne[1] : (uint32_t)b->ne[1];
-    vk_pipeline pipeline = ggml_vk_mat_vec_glu_pipeline(ctx, mm);
+    const uint32_t n_tok = id ? (uint32_t)ids->ne[1] : 1;
+    vk_pipeline pipeline = ggml_vk_moe_gate_up_pipeline(ctx, mm);
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, n_tok);
 
     const uint32_t K = (uint32_t)a->ne[0];
     const uint32_t M = (uint32_t)a->ne[1];
+    // The GLU op is in bits 8-11 of the fusion flags.
     uint32_t fusion_flags = (uint32_t)ggml_get_glu_op(dst) << 8;
-    const ggml_tensor * sg = ggml_get_src_scale(mm, 0);
-    const ggml_tensor * su = ggml_get_src_scale(up, 0);
+    const ggml_tensor * scale_g = ggml_get_src_scale(mm, 0);
+    const ggml_tensor * scale_u = ggml_get_src_scale(up, 0);
     const vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, dst);
     vk_subbuffer d_F0 = d_D;
     vk_subbuffer d_F1 = d_D;
-    if (sg) {
-        d_F0 = ggml_vk_tensor_subbuffer(ctx, sg);
-        d_F1 = ggml_vk_tensor_subbuffer(ctx, su);
+    if (scale_g) {
+        d_F0 = ggml_vk_tensor_subbuffer(ctx, scale_g);
+        d_F1 = ggml_vk_tensor_subbuffer(ctx, scale_u);
         fusion_flags |= MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE;
-        if (ggml_nelements(sg) > 1) {
+        if (ggml_nelements(scale_g) > 1) {
             fusion_flags |= MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC;
         }
-        if (id && sg->ne[0] == M && sg->ne[1] == a->ne[2]) {
+        if (id && scale_g->ne[0] == M && scale_g->ne[1] == a->ne[2]) {
             fusion_flags |= MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D;
         }
     }
@@ -9595,6 +9379,7 @@ static void ggml_vk_mat_vec_glu(ggml_backend_vk_context * ctx, vk_context & subc
         d_bias_u = ggml_vk_tensor_subbuffer(ctx, bias_u);
         fusion_flags |= MAT_VEC_FUSION_FLAGS_BIAS0;
     }
+    // The parameters of swiglu_oai (alpha, limit) and swiglu_clamp (limit).
     const float alpha = ggml_get_op_params_f32(dst, 2);
     const float limit = ggml_get_op_params_f32(dst, 3);
     const vk_subbuffer d_A = ggml_vk_tensor_subbuffer(ctx, a);
@@ -9621,69 +9406,9 @@ static void ggml_vk_mat_vec_glu(ggml_backend_vk_context * ctx, vk_context & subc
             0, 1, 1, 1, 1,
             alpha, limit
         };
+        // Binding 5 (the ids) is unused.
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { d_A, d_B, d_D, d_F0, d_F1, d_D, d_U, d_bias_g, d_bias_u }, pc, { M, 1, 1 });
     }
-}
-
-// See ggml_vk_moe_gate_up_nodes.
-static void ggml_vk_moe_gate_up(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph, int node_idx) {
-    const ggml_tensor * dst = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
-    // Gate and up are the GLU's inputs.
-    const ggml_tensor * mm = dst->src[0];
-    const ggml_tensor * up = dst->src[1];
-    const ggml_tensor * bias_g = nullptr;
-    const ggml_tensor * bias_u = nullptr;
-    if (mm->op == GGML_OP_ADD_ID) {
-        bias_g = mm->src[1];
-        bias_u = up->src[1];
-        mm = mm->src[0];
-        up = up->src[0];
-    }
-    if (ggml_vk_mat_vec_glu_ok(ctx, mm, up)) {
-        ggml_vk_mat_vec_glu(ctx, subctx, mm, up, bias_g, bias_u, dst);
-        return;
-    }
-    if (getenv("GGML_VK_MOE_ALT_STRICT")) { // TEMP check
-        GGML_ABORT("gate+up fell back to the MoE kernel: %s %s", ggml_op_name(mm->op), ggml_type_name(mm->src[0]->type));
-    }
-    const ggml_tensor * a = mm->src[0];
-    const ggml_tensor * b = mm->src[1];
-    // A dense MUL_MAT has no ids. Its one matrix is expert 0, and its src[2] is the weight scale.
-    const ggml_tensor * ids = mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2] : nullptr;
-
-    vk_op_moe_vec_push_constants pc {};
-    pc.M = (uint32_t)a->ne[1];
-    pc.nb02 = ids ? ggml_vk_moe_expert_stride(a) : 0;
-    pc.nei0 = ids ? (uint32_t)ids->ne[0] : 1;
-    pc.nb11 = b->ne[1] == 1 ? 0 : (uint32_t)(b->nb[1] / sizeof(float));
-    pc.nb12 = (uint32_t)((ids ? b->nb[2] : b->nb[1]) / sizeof(float));
-    pc.nbi1 = ids ? (uint32_t)(ids->nb[1] / sizeof(int32_t)) : 0;
-    pc.bias_stride = bias_g ? (uint32_t)(bias_g->nb[1] / sizeof(float)) : 0;
-    const ggml_tensor * weight_scale = ggml_vk_moe_vec_scale(mm, pc.scale_stride, pc.scale_row);
-    const ggml_tensor * up_scale = ggml_get_src_scale(up, 0);
-    // The parameters of swiglu_oai (alpha, limit) and swiglu_clamp (limit).
-    pc.alpha = ggml_get_op_params_f32(dst, 2);
-    pc.limit = ggml_get_op_params_f32(dst, 3);
-
-    const vk_moe_vec_key key = { a->type, (uint32_t)a->ne[0], 0, (int32_t)ggml_get_glu_op(dst), bias_g != nullptr };
-    const vk_moe_vec_config c = ggml_vk_moe_vec_config(key.sum_slots);
-    GGML_ASSERT(pc.M % c.rows == 0);
-    // A subgroup for every ROWS gate rows of an expert, and one for the up rows.
-    const uint32_t n_subgroups = 2 * pc.nei0 * pc.M / c.rows;
-    const uint32_t n_tok = ids ? (uint32_t)ids->ne[1] : (uint32_t)b->ne[1];
-    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, b);
-    const vk_subbuffer a_buf = ggml_vk_moe_subbuffer(ctx, a, pc.a_offset0, b_buf);
-    const vk_subbuffer up_buf = ggml_vk_moe_subbuffer(ctx, up->src[0], pc.a_offset1, a_buf);
-    const vk_subbuffer bias_g_buf = ggml_vk_moe_subbuffer(ctx, bias_g, pc.bias_offset0, b_buf);
-    const vk_subbuffer bias_u_buf = ggml_vk_moe_subbuffer(ctx, bias_u, pc.bias_offset1, b_buf);
-    const vk_subbuffer scale_buf = ggml_vk_moe_subbuffer(ctx, weight_scale, pc.scale_offset0, b_buf);
-    const vk_subbuffer up_scale_buf = ggml_vk_moe_subbuffer(ctx, up_scale, pc.scale_offset1, b_buf);
-    vk_pipeline pipeline = ggml_vk_moe_vec_pipeline(ctx, key);
-    // gate+up doesn't use the routing weights.
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        { b_buf, ids ? ggml_vk_tensor_subbuffer(ctx, ids) : b_buf, ggml_vk_tensor_subbuffer(ctx, dst), b_buf,
-          a_buf, up_buf, bias_g_buf, bias_u_buf, scale_buf, up_scale_buf },
-        pc, { CEIL_DIV(n_subgroups, c.nsg), n_tok, 1 });
 }
 
 static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {

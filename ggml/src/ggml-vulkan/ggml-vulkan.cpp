@@ -17254,13 +17254,22 @@ struct vk_schedule_node {
 #endif
 };
 
+struct vk_schedule_input {
+    int remaining_reads = 0;
+    int written_in_region = -1;
+};
+
+static const ggml_tensor * ggml_vk_schedule_storage(const ggml_tensor * t) {
+    return t->view_src ? t->view_src : t;
+}
+
 static void ggml_vk_schedule_dependencies(const ggml_cgraph * graph, std::vector<vk_schedule_node> & nodes,
-                                         std::unordered_map<const ggml_tensor *, int> & index) {
+                                         std::unordered_map<const ggml_tensor *, int> & index,
+                                         std::unordered_map<const ggml_tensor *, vk_schedule_input> & inputs) {
     struct access {
         int writer = -1;
         std::vector<int> readers;
     };
-    auto base = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
     // Graph inputs and views can share storage even when there is no direct producer edge.
     std::unordered_map<const ggml_tensor *, access> accesses;
     for (int i = 0; i < graph->n_nodes; ++i) {
@@ -17288,7 +17297,11 @@ static void ggml_vk_schedule_dependencies(const ggml_cgraph * graph, std::vector
                 }
             }
             if (compute) {
-                auto & a = accesses[base(src)];
+                const auto * storage = ggml_vk_schedule_storage(src);
+                auto & a = accesses[storage];
+                if (storage->op != GGML_OP_NONE && !(storage->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                    ++inputs[storage].remaining_reads;
+                }
                 depend_on(a.writer);
 #ifdef GGML_VULKAN_CODEGEN
                 if (a.writer >= 0 && graph->nodes[a.writer]->view_src && graph->nodes[a.writer] != src) {
@@ -17300,7 +17313,7 @@ static void ggml_vk_schedule_dependencies(const ggml_cgraph * graph, std::vector
         }
         if (compute) {
             auto write = [&](const ggml_tensor * dst) {
-                auto & a = accesses[base(dst)];
+                auto & a = accesses[ggml_vk_schedule_storage(dst)];
                 depend_on(a.writer);
                 for (int reader : a.readers) {
                     depend_on(reader);
@@ -17580,7 +17593,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, ggml_cgraph * graph, ggml_ba
 
     std::vector<vk_schedule_node> nodes(graph->n_nodes);
     std::unordered_map<const ggml_tensor *, int> index;
-    ggml_vk_schedule_dependencies(graph, nodes, index);
+    std::unordered_map<const ggml_tensor *, vk_schedule_input> inputs;
+    ggml_vk_schedule_dependencies(graph, nodes, index, inputs);
     ggml_vk_schedule_regions(graph, ctx->device, nodes, index);
 
     std::vector<int> ready, order;
@@ -17660,8 +17674,31 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, ggml_cgraph * graph, ggml_ba
                 nodes[i].pending = -1;
             }
         }
-        for (size_t j = first; j < order.size(); ++j) {
-            release(order[j], ready);
+        for (size_t j = first; j < order.size();) {
+            const int root = order[j];
+            const auto * region = nodes[root].selected;
+            const size_t end = j + (region ? region->nodes.size() : 1);
+            for (; j < end; ++j) {
+                auto * t = graph->nodes[order[j]];
+                release(order[j], ready);
+                if (ggml_op_is_empty(t->op)) {
+                    continue;
+                }
+                // Keep a region's last-read inputs alive so a later dispatch in this wave can overlap it.
+                for (auto * src : t->src) {
+                    if (src) {
+                        auto it = inputs.find(ggml_vk_schedule_storage(src));
+                        if (it != inputs.end() && --it->second.remaining_reads == 0 &&
+                            it->second.written_in_region != root && end < order.size()) {
+                            params->add_alloc_dep(params->user_data, src, graph->nodes[order.back()]);
+                        }
+                    }
+                }
+                auto dst = inputs.find(ggml_vk_schedule_storage(t));
+                if (dst != inputs.end()) {
+                    dst->second.written_in_region = root;
+                }
+            }
         }
     }
     GGML_ASSERT((int) order.size() == graph->n_nodes);

@@ -349,44 +349,43 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 #endif
 
 #if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
-// 4-byte loads for Q4_K blocks (144 bytes) and Q5_K blocks (176 bytes)
-i32vec4 repack4(uint ib, uint iqs) {
-    const uint ib_k = ib / 8;
-    const uint iqs_k = (ib % 8) * 8 + iqs;
+// Q4_K blocks (144 bytes) and Q5_K blocks (176 bytes) are multiples of 16 bytes. So a tile reads the block header
+// (dm and the scales), its 16 qs bytes and, for Q5_K, its 16 qh bytes with one aligned 128-bit load each.
+layout (binding = 0) readonly buffer A_V4 {uvec4 data_a_v4[];};
+#if defined(DATA_A_Q4_K)
+const uint A_V4_PER_BLOCK = 9;
+const uint A_V4_QS = 1;
+#else
+const uint A_V4_PER_BLOCK = 11;
+const uint A_V4_QS = 3;
+#endif
 
+struct a_tile {
+    i32vec4 qs;
+    vec2 dm_scale;
+};
+
+a_tile load_a_tile(const uint ib_a, const uint iqs4) {
+    const uint iqs = iqs4 * 4;
+    const uint ib_k = ib_a / 8;
+    const uint iqs_k = (ib_a % 8) * 8 + iqs;
+    const uint base = ib_k * A_V4_PER_BLOCK;
+
+    const uvec4 hdr = data_a_v4[base];
     const uint qs_idx = (iqs_k / 16) * 8 + (iqs_k % 8);
     const uint qs_shift = ((iqs_k % 16) / 8) * 4;
-
+    const uvec4 qs = data_a_v4[base + A_V4_QS + qs_idx / 4];
 #if defined(DATA_A_Q4_K)
-    const uint32_t vals0 = (data_a_packed32[ib_k].qs[qs_idx    ] >> qs_shift) & 0x0F0F0F0F;
-    const uint32_t vals1 = (data_a_packed32[ib_k].qs[qs_idx + 1] >> qs_shift) & 0x0F0F0F0F;
-    const uint32_t vals2 = (data_a_packed32[ib_k].qs[qs_idx + 2] >> qs_shift) & 0x0F0F0F0F;
-    const uint32_t vals3 = (data_a_packed32[ib_k].qs[qs_idx + 3] >> qs_shift) & 0x0F0F0F0F;
-
-    return i32vec4(vals0, vals1, vals2, vals3);
-#else // defined(DATA_A_Q5_K)
-    const uint qh_idx = iqs;
+    const i32vec4 vals = i32vec4((qs >> qs_shift) & 0x0F0F0F0F);
+#else
+    const uvec4 qh = data_a_v4[base + 1 + iqs / 4];
     const uint qh_shift = iqs_k / 8;
-
-    return i32vec4(((data_a_packed32[ib_k].qs[qs_idx    ] >> qs_shift) & 0x0F0F0F0F) |
-                  (((data_a_packed32[ib_k].qh[qh_idx    ] >> qh_shift) & 0x01010101) << 4),
-                   ((data_a_packed32[ib_k].qs[qs_idx + 1] >> qs_shift) & 0x0F0F0F0F) |
-                  (((data_a_packed32[ib_k].qh[qh_idx + 1] >> qh_shift) & 0x01010101) << 4),
-                   ((data_a_packed32[ib_k].qs[qs_idx + 2] >> qs_shift) & 0x0F0F0F0F) |
-                  (((data_a_packed32[ib_k].qh[qh_idx + 2] >> qh_shift) & 0x01010101) << 4),
-                   ((data_a_packed32[ib_k].qs[qs_idx + 3] >> qs_shift) & 0x0F0F0F0F) |
-                  (((data_a_packed32[ib_k].qh[qh_idx + 3] >> qh_shift) & 0x01010101) << 4));
+    const i32vec4 vals = i32vec4(((qs >> qs_shift) & 0x0F0F0F0F) | (((qh >> qh_shift) & 0x01010101) << 4));
 #endif
-}
 
-vec2 get_dm_scale(uint ib, uint iqs) {
-    const uint ib_k = ib / 8;
-    const uint iqs_k = (ib % 8) * 8 + iqs;
+    // hdr.x holds dm as two f16 values, hdr.yzw the 12 scale bytes.
+    const uvec3 scales = hdr.yzw;
     const uint is = iqs_k / 8;
-
-    const uvec3 scales = uvec3(data_a_packed32[ib_k].scales[0],
-                               data_a_packed32[ib_k].scales[1],
-                               data_a_packed32[ib_k].scales[2]);
     const uint scalesoffs = (is & 3) * 8;
 
     const uint scidx0 = (is < 4) ? 0 : 2;
@@ -398,18 +397,8 @@ vec2 get_dm_scale(uint ib, uint iqs) {
 
     const uint8_t sc    = uint8_t(((scales[scidx0] >> scidxshift0) & 0xF) | ((scales[0] >> scidxshift1) & 0x30));
     const uint8_t mbyte = uint8_t(((scales[mbidx0] >> mbidxshift0) & 0xF) | ((scales[1] >> mbidxshift1) & 0x30));
-    u8vec2 scale_dm = u8vec2(sc, mbyte);
 
-    return FLOAT_TYPEV2(data_a_packed32[ib_k].dm) * FLOAT_TYPEV2(scale_dm);
-}
-
-struct a_tile {
-    i32vec4 qs;
-    vec2 dm_scale;
-};
-
-a_tile load_a_tile(const uint ib_a, const uint iqs) {
-    return a_tile(repack4(ib_a, iqs * 4), get_dm_scale(ib_a, iqs * 4));
+    return a_tile(vals, FLOAT_TYPEV2(unpackHalf2x16(hdr.x)) * FLOAT_TYPEV2(u8vec2(sc, mbyte)));
 }
 
 FLOAT_TYPE dot_a_tile(const a_tile t) {

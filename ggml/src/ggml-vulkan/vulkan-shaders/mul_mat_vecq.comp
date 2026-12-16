@@ -138,6 +138,14 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     const uint b_qs_idx = tid % (32 / K_PER_ITER);
     uint col = tid * K_PER_ITER;
+#if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+    // With the 128-bit weight loads, q4_K and q5_K are faster without the manual unroll below.
+    [[dont_unroll]] while (num_iters > 0) {
+        iter(temp, first_row, num_rows, col, b_qs_idx);
+        col += col_stride;
+        num_iters--;
+    }
+#else
     while (num_iters >= 4) {
         // Manually partially unroll the loop
         [[unroll]] for (uint k = 0; k < 4; ++k) {
@@ -160,6 +168,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     if (num_iters > 0) {
         iter(temp, first_row, num_rows, col, b_qs_idx);
     }
+#endif
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }

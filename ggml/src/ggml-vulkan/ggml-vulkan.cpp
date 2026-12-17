@@ -1809,17 +1809,21 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
 
 static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_t n, uint32_t k, ggml_type src0_type);
 
-// CM2 uses narrow tiles for N up to 32 above this limit; CM1 uses them for 9 <= N <= 32.
-// With CM2, the q8_1 integer dot product mat-vec (MMVQ) beats the narrow tile up to eight columns, except for mxfp4,
-// which only wins up to six. Most dequant mat-vecs only win up to three columns, but q6_K and f32 stay ahead up to four.
+// CM2 uses narrow tiles for N up to 32 above this limit; CM1 uses them for 9 <= N <= 32, so without CM2 the mat-vec
+// takes up to eight columns.
+// With CM2, the q8_1 integer dot product mat-vec (MMVQ) beats the narrow tile up to twelve columns (mxfp4 eight) on
+// GPUs with few SMs. With many SMs, each SM gets few MMVQ workgroups, and in models the narrow tile wins from seven
+// columns on (measured on 46 and 170 SMs). Most dequant mat-vecs only win up to three columns, but q6_K and f32 stay
+// ahead up to four.
 static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device, ggml_type src0_type) {
     if (!device->coopmat2 || device->disable_narrow_mul_mat) {
-        return mul_mat_vec_max_cols;
+        return 8u;
     }
     const bool mmvq = device->pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_SUBGROUP][src0_type][0] != nullptr &&
                       ggml_vk_should_use_mmvq(device, 0, 2, 0, src0_type);
     if (mmvq) {
-        return src0_type == GGML_TYPE_MXFP4 ? 6u : 8u;
+        const uint32_t max_cols = device->shader_core_count > 64 ? 6u : mul_mat_vec_max_cols;
+        return src0_type == GGML_TYPE_MXFP4 ? std::min(max_cols, 8u) : max_cols;
     }
     return src0_type == GGML_TYPE_Q6_K || src0_type == GGML_TYPE_F32 ? 4u : 3u;
 }
@@ -3860,6 +3864,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (device->integer_dot_product) {
                 const uint32_t subgroup_size_int = (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control) ? device->subgroup_min_size : device->subgroup_size;
                 const uint32_t wg_size_subgroup_int = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size_int : (subgroup_size_int * 4);
+                // On NVIDIA (Turing and newer), from five columns on, a workgroup is one subgroup. The subgroup slot
+                // gets more rows so that they share each B load. The large slot is used for fewer rows (see
+                // ggml_vk_get_dequantize_mul_mat_vec), and gets 2 rows so that those rows still fill the GPU.
+                const bool nvidia_cols = i >= 4 && device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+                                         device->architecture != vk_device_architecture::NVIDIA_PRE_TURING;
+                const bool one_subgroup_large = nvidia_cols && w == DMMV_WG_SIZE_LARGE;
+                const shader_reduction_mode reduc_q = one_subgroup_large && use_subgroups ? SHADER_REDUCTION_MODE_SUBGROUP : reduc;
 
                 const struct {
                     ggml_type type;
@@ -3868,40 +3879,41 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     const char * shader_data;
                     uint32_t default_rows;
                 } shaders[] = {
-                    {GGML_TYPE_Q2_0,   "mul_mat_vec_q2_0_q8_1_f32",   arr_dmmv_q2_0_q8_1_f32_len[reduc],   arr_dmmv_q2_0_q8_1_f32_data[reduc],   2*rm_kq_int},
-                    {GGML_TYPE_Q4_0,   "mul_mat_vec_q4_0_q8_1_f32",   arr_dmmv_q4_0_q8_1_f32_len[reduc],   arr_dmmv_q4_0_q8_1_f32_data[reduc],   rm_stdq_int},
-                    {GGML_TYPE_Q4_1,   "mul_mat_vec_q4_1_q8_1_f32",   arr_dmmv_q4_1_q8_1_f32_len[reduc],   arr_dmmv_q4_1_q8_1_f32_data[reduc],   rm_stdq_int},
-                    {GGML_TYPE_Q5_0,   "mul_mat_vec_q5_0_q8_1_f32",   arr_dmmv_q5_0_q8_1_f32_len[reduc],   arr_dmmv_q5_0_q8_1_f32_data[reduc],   rm_stdq_int},
-                    {GGML_TYPE_Q5_1,   "mul_mat_vec_q5_1_q8_1_f32",   arr_dmmv_q5_1_q8_1_f32_len[reduc],   arr_dmmv_q5_1_q8_1_f32_data[reduc],   rm_stdq_int},
-                    {GGML_TYPE_Q8_0,   "mul_mat_vec_q8_0_q8_1_f32",   arr_dmmv_q8_0_q8_1_f32_len[reduc],   arr_dmmv_q8_0_q8_1_f32_data[reduc],   rm_stdq_int},
-                    {GGML_TYPE_MXFP4,  "mul_mat_vec_mxfp4_q8_1_f32",  arr_dmmv_mxfp4_q8_1_f32_len[reduc],  arr_dmmv_mxfp4_q8_1_f32_data[reduc],  2*rm_stdq_int},
-                    {GGML_TYPE_Q2_K,   "mul_mat_vec_q2_k_q8_1_f32",   arr_dmmv_q2_k_q8_1_f32_len[reduc],   arr_dmmv_q2_k_q8_1_f32_data[reduc],   2*rm_kq_int},
-                    {GGML_TYPE_Q3_K,   "mul_mat_vec_q3_k_q8_1_f32",   arr_dmmv_q3_k_q8_1_f32_len[reduc],   arr_dmmv_q3_k_q8_1_f32_data[reduc],   rm_kq_int},
-                    {GGML_TYPE_Q4_K,   "mul_mat_vec_q4_k_q8_1_f32",   arr_dmmv_q4_k_q8_1_f32_len[reduc],   arr_dmmv_q4_k_q8_1_f32_data[reduc],   rm_kq_int},
-                    {GGML_TYPE_Q5_K,   "mul_mat_vec_q5_k_q8_1_f32",   arr_dmmv_q5_k_q8_1_f32_len[reduc],   arr_dmmv_q5_k_q8_1_f32_data[reduc],   rm_kq_int},
-                    {GGML_TYPE_Q6_K,   "mul_mat_vec_q6_k_q8_1_f32",   arr_dmmv_q6_k_q8_1_f32_len[reduc],   arr_dmmv_q6_k_q8_1_f32_data[reduc],   rm_kq_int},
-                    {GGML_TYPE_IQ1_S,  "mul_mat_vec_iq1_s_q8_1_f32",  arr_dmmv_iq1_s_q8_1_f32_len[reduc],  arr_dmmv_iq1_s_q8_1_f32_data[reduc],  rm_iq_int(i)},
-                    {GGML_TYPE_IQ1_M,  "mul_mat_vec_iq1_m_q8_1_f32",  arr_dmmv_iq1_m_q8_1_f32_len[reduc],  arr_dmmv_iq1_m_q8_1_f32_data[reduc],  rm_iq_int(i)},
-                    {GGML_TYPE_IQ4_XS, "mul_mat_vec_iq4_xs_q8_1_f32", arr_dmmv_iq4_xs_q8_1_f32_len[reduc], arr_dmmv_iq4_xs_q8_1_f32_data[reduc], rm_stdq_int},
+                    {GGML_TYPE_Q2_0,   "mul_mat_vec_q2_0_q8_1_f32",   arr_dmmv_q2_0_q8_1_f32_len[reduc_q],   arr_dmmv_q2_0_q8_1_f32_data[reduc_q],   2*rm_kq_int},
+                    {GGML_TYPE_Q4_0,   "mul_mat_vec_q4_0_q8_1_f32",   arr_dmmv_q4_0_q8_1_f32_len[reduc_q],   arr_dmmv_q4_0_q8_1_f32_data[reduc_q],   rm_stdq_int},
+                    {GGML_TYPE_Q4_1,   "mul_mat_vec_q4_1_q8_1_f32",   arr_dmmv_q4_1_q8_1_f32_len[reduc_q],   arr_dmmv_q4_1_q8_1_f32_data[reduc_q],   rm_stdq_int},
+                    {GGML_TYPE_Q5_0,   "mul_mat_vec_q5_0_q8_1_f32",   arr_dmmv_q5_0_q8_1_f32_len[reduc_q],   arr_dmmv_q5_0_q8_1_f32_data[reduc_q],   rm_stdq_int},
+                    {GGML_TYPE_Q5_1,   "mul_mat_vec_q5_1_q8_1_f32",   arr_dmmv_q5_1_q8_1_f32_len[reduc_q],   arr_dmmv_q5_1_q8_1_f32_data[reduc_q],   rm_stdq_int},
+                    {GGML_TYPE_Q8_0,   "mul_mat_vec_q8_0_q8_1_f32",   arr_dmmv_q8_0_q8_1_f32_len[reduc_q],   arr_dmmv_q8_0_q8_1_f32_data[reduc_q],   rm_stdq_int},
+                    {GGML_TYPE_MXFP4,  "mul_mat_vec_mxfp4_q8_1_f32",  arr_dmmv_mxfp4_q8_1_f32_len[reduc_q],  arr_dmmv_mxfp4_q8_1_f32_data[reduc_q],  2*rm_stdq_int},
+                    {GGML_TYPE_Q2_K,   "mul_mat_vec_q2_k_q8_1_f32",   arr_dmmv_q2_k_q8_1_f32_len[reduc_q],   arr_dmmv_q2_k_q8_1_f32_data[reduc_q],   2*rm_kq_int},
+                    {GGML_TYPE_Q3_K,   "mul_mat_vec_q3_k_q8_1_f32",   arr_dmmv_q3_k_q8_1_f32_len[reduc_q],   arr_dmmv_q3_k_q8_1_f32_data[reduc_q],   rm_kq_int},
+                    {GGML_TYPE_Q4_K,   "mul_mat_vec_q4_k_q8_1_f32",   arr_dmmv_q4_k_q8_1_f32_len[reduc_q],   arr_dmmv_q4_k_q8_1_f32_data[reduc_q],   rm_kq_int},
+                    {GGML_TYPE_Q5_K,   "mul_mat_vec_q5_k_q8_1_f32",   arr_dmmv_q5_k_q8_1_f32_len[reduc_q],   arr_dmmv_q5_k_q8_1_f32_data[reduc_q],   rm_kq_int},
+                    {GGML_TYPE_Q6_K,   "mul_mat_vec_q6_k_q8_1_f32",   arr_dmmv_q6_k_q8_1_f32_len[reduc_q],   arr_dmmv_q6_k_q8_1_f32_data[reduc_q],   rm_kq_int},
+                    {GGML_TYPE_IQ1_S,  "mul_mat_vec_iq1_s_q8_1_f32",  arr_dmmv_iq1_s_q8_1_f32_len[reduc_q],  arr_dmmv_iq1_s_q8_1_f32_data[reduc_q],  rm_iq_int(i)},
+                    {GGML_TYPE_IQ1_M,  "mul_mat_vec_iq1_m_q8_1_f32",  arr_dmmv_iq1_m_q8_1_f32_len[reduc_q],  arr_dmmv_iq1_m_q8_1_f32_data[reduc_q],  rm_iq_int(i)},
+                    {GGML_TYPE_IQ4_XS, "mul_mat_vec_iq4_xs_q8_1_f32", arr_dmmv_iq4_xs_q8_1_f32_len[reduc_q], arr_dmmv_iq4_xs_q8_1_f32_data[reduc_q], rm_stdq_int},
                 };
 
                 const bool use_four_rows = is_rdna3_or_4 && i >= 4;
-                const bool nvidia_mmvq_rows = device->vendor_id == VK_VENDOR_ID_NVIDIA &&
-                                              device->architecture != vk_device_architecture::NVIDIA_PRE_TURING;
                 const bool rdna4_amd_prop = device->architecture == AMD_RDNA4 && device->driver_id == vk::DriverId::eAmdProprietary;
                 for (const auto & shader : shaders) {
                     // Four rows can be slower for these quants on the AMD proprietary driver.
                     const bool use_default_rows = rdna4_amd_prop &&
                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
                     uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
-                    // From five columns on, NVIDIA is faster when more rows share each B load.
-                    if (nvidia_mmvq_rows && i >= 4) {
+                    uint32_t wg_size = wg_size_subgroup_int;
+                    if (one_subgroup_large) {
+                        wg_size = subgroup_size_int;
+                        rows = 2;
+                    } else if (nvidia_cols) {
                         rows = shader.type == GGML_TYPE_IQ4_XS ? 2u : std::max(rows, 4u);
                     }
 
                     ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],
                                             shader.name, shader.shader_size, shader.shader_data, "main", mul_mat_vec_num_bindings,
-                                            sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1},
+                                            sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size, rows, i+1},
                                             1, true, use_subgroups, subgroup_size_int);
                 }
             }
@@ -9381,7 +9393,7 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const 
     if (ctx->num_additional_fused_ops == 0 &&
         (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) &&
         (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16 || ggml_is_quantized(src1->type)) &&
-        dst->ne[0] == 1 && dst->ne[1] > mul_mat_vec_max_cols &&
+        dst->ne[0] == 1 && dst->ne[1] > ggml_vk_mul_mat_vec_max_cols(ctx->device, src0->type) &&
         src0->ne[2] == 1 && src0->ne[3] == 1 &&
         src1->ne[2] == 1 && src1->ne[3] == 1 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&

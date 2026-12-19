@@ -184,19 +184,13 @@ static __device__ __forceinline__ void depth_mix_load(float (&v)[VEC], const flo
     }
 }
 
-// the VEC elements are stride apart, they take one access only when they are adjacent
 template <int VEC>
-static __device__ __forceinline__ void depth_mix_store(float * x, const float (&v)[VEC], const int stride) {
+static __device__ __forceinline__ void depth_mix_store(float * x, const float (&v)[VEC]) {
     static_assert(VEC == 1 || VEC == 4, "depth_mix: VEC must be 1 or 4");
     if constexpr (VEC == 4) {
-        if (stride == 1) {
-            *(float4 *) x = make_float4(v[0], v[1], v[2], v[3]);
-            return;
-        }
-    }
-#pragma unroll
-    for (int j = 0; j < VEC; ++j) {
-        x[j*stride] = v[j];
+        *(float4 *) x = make_float4(v[0], v[1], v[2], v[3]);
+    } else {
+        x[0] = v[0];
     }
 }
 
@@ -325,8 +319,8 @@ static __global__ void depth_mix_f32(
             o[j] += p_cur*xi[j];
         }
 
-        // dst is [Q, n, T]
-        depth_mix_store(dst + ((int64_t) t*n + i)*Q + q, o, Q);
+        // dst is [n, Q, T]
+        depth_mix_store(dst + ((int64_t) t*Q + q)*n + i, o);
     }
 }
 
@@ -339,7 +333,7 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
 
     GGML_ASSERT(B >= 1 && B <= GGML_CUDA_DEPTH_MIX_MAX_ROWS);
     GGML_ASSERT(stack->nb[0] == sizeof(float) && cur->nb[0] == sizeof(float) && query->nb[0] == sizeof(float));
-    GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == Q && dst->ne[1] == n && dst->ne[2] == T);
+    GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == n && dst->ne[1] == Q && dst->ne[2] == T);
     GGML_ASSERT(T <= 65535 && Q <= 65535);
 
     const int  block_size = 192;
@@ -692,7 +686,7 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
     return n - 1;
 }
 
-// depth mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX, TRANSPOSE -> CONT -> MUL_MAT
+// depth mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX -> TRANSPOSE -> OUT_PROD
 int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth_mix_match & match) {
     const ggml_tensor * node     = cgraph->nodes[i];
     const bool          has_norm = node->op == GGML_OP_RMS_NORM;
@@ -722,8 +716,7 @@ int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth
     ops[n++] = GGML_OP_MUL_MAT;
     ops[n++] = GGML_OP_SOFT_MAX;
     ops[n++] = GGML_OP_TRANSPOSE;
-    ops[n++] = GGML_OP_CONT;
-    ops[n++] = GGML_OP_MUL_MAT;
+    ops[n++] = GGML_OP_OUT_PROD;
 
     if (i + n > cgraph->n_nodes) {
         return 0;
@@ -735,18 +728,17 @@ int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth
     }
 
     const ggml_tensor * rep = has_rep ? cgraph->nodes[j + 1] : nullptr;
-    const ggml_tensor * mm1 = cgraph->nodes[i + n - 5];
-    const ggml_tensor * sm  = cgraph->nodes[i + n - 4];
-    const ggml_tensor * tr  = cgraph->nodes[i + n - 3];
-    const ggml_tensor * ct  = cgraph->nodes[i + n - 2];
-    ggml_tensor *       mm2 = cgraph->nodes[i + n - 1];
+    const ggml_tensor * mm1 = cgraph->nodes[i + n - 4];
+    const ggml_tensor * sm  = cgraph->nodes[i + n - 3];
+    const ggml_tensor * tr  = cgraph->nodes[i + n - 2];
+    ggml_tensor *       op  = cgraph->nodes[i + n - 1];
 
     const ggml_tensor * stack = cc->src[0];
     const ggml_tensor * cur   = has_norm ? node->src[0] : cc->src[1];
     const ggml_tensor * query = has_rep ? rep->src[0] : mm1->src[1];
 
     if (mm1->src[0] != cc || mm1->src[1] != (has_rep ? rep : query) || sm->src[0] != mm1 || sm->src[1] || sm->src[2] ||
-        ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != cc || ct->src[0] != tr || mm2->src[0] != sm || mm2->src[1] != ct) {
+        ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != sm || op->src[0] != cc || op->src[1] != tr) {
         return 0;
     }
 
@@ -755,7 +747,7 @@ int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth
     const int64_t B  = stack->ne[1];
     const int64_t Q  = query->ne[1];
 
-    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ stack, cur, query, cc, mm1, sm, mm2 }) {
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ stack, cur, query, cc, mm1, sm, op }) {
         if (t->type != GGML_TYPE_F32) {
             return 0;
         }
@@ -763,7 +755,7 @@ int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth
     if (cur->nb[0] != sizeof(float) || cur->ne[1] != 1 || cur->ne[3] != 1 || !ggml_is_contiguous(stack) ||
         stack->ne[0] != ne || stack->ne[2] != T || stack->ne[3] != 1 || B < 1 || B > GGML_CUDA_DEPTH_MIX_MAX_ROWS ||
         !ggml_is_contiguous(query) || query->ne[0] != ne || query->ne[2] != 1 || query->ne[3] != 1 || (!has_rep && T != 1) ||
-        mm2->ne[0] != Q || mm2->ne[1] != ne || mm2->ne[2] != T || !ggml_is_contiguous(mm2)) {
+        op->ne[0] != ne || op->ne[1] != Q || op->ne[2] != T || !ggml_is_contiguous(op)) {
         return 0;
     }
 
@@ -775,7 +767,7 @@ int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth
     match.stack    = stack;
     match.cur      = cur;
     match.query    = query;
-    match.dst      = mm2;
+    match.dst      = op;
     match.norm_cur = has_norm;
     match.eps      = has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
     match.scale    = ggml_get_op_params_f32(sm, 0);

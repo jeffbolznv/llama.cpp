@@ -3490,6 +3490,72 @@ struct test_mul_mat_epilogue : public test_case {
     }
 };
 
+// An op other than a mat-mul, followed by elementwise ops a backend may fuse into it. The anchor is
+// rms_norm or l2_norm (of the rows), cont (of a permutation), or cont_row (of one strided column, as
+// a row). Each entry of ops is scale, tanh, mul or add with a new operand, or mul_row with a new
+// row. mul_sigmoid and mul_silu_row multiply by an activation of a new operand that the graph
+// computes after the anchor, like the output gate of a gated norm. sigmoid_mul does too, but there
+// the graph computes the activation before the anchor.
+struct test_op_epilogue : public test_case {
+    const std::string anchor;
+    const std::vector<std::string> ops;
+
+    test_op_epilogue(std::string anchor, std::vector<std::string> ops)
+        : anchor(std::move(anchor)), ops(std::move(ops)) {}
+
+    std::string vars() override {
+        std::string chain;
+        for (const std::string & op : ops) {
+            chain += (chain.empty() ? "" : "+") + op;
+        }
+        return VARS_TO_STR2(anchor, chain);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "OP_EPILOGUE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x;
+        if (anchor == "rms_norm") {
+            x = ggml_rms_norm(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 12, 3), 1e-6f);
+        } else if (anchor == "l2_norm") {
+            x = ggml_l2_norm(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 12, 3), 1e-6f);
+        } else if (anchor == "cont") {
+            x = ggml_cont(ctx, ggml_permute(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 12, 3), 0, 2, 1, 3));
+        } else {
+            // column 1 of [4, 96], like a tap window of a short convolution
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 96);
+            x = ggml_cont(ctx, ggml_transpose(ctx, ggml_view_2d(ctx, a, 1, 96, a->nb[1], a->nb[0])));
+        }
+
+        for (const std::string & op : ops) {
+            if (op == "scale") {
+                x = ggml_scale(ctx, x, 0.5f);
+            } else if (op == "tanh") {
+                x = ggml_tanh(ctx, x);
+            } else if (op == "mul_row" || op == "mul_silu_row") {
+                ggml_tensor * o = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, x->ne[0]);
+                ggml_set_name(o, "operand");
+                x = ggml_mul(ctx, x, op == "mul_row" ? o : ggml_silu(ctx, o));
+            } else if (op == "mul_sigmoid" || op == "sigmoid_mul") {
+                ggml_tensor * o = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+                ggml_set_name(o, "operand");
+                x = op == "mul_sigmoid" ? ggml_mul(ctx, x, ggml_sigmoid(ctx, o)) : ggml_mul(ctx, ggml_sigmoid(ctx, o), x);
+            } else {
+                ggml_tensor * o = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+                ggml_set_name(o, "operand");
+                x = op == "mul" ? ggml_mul(ctx, x, o) : ggml_add(ctx, x, o);
+            }
+        }
+        ggml_set_name(x, "out");
+        return x;
+    }
+};
+
 // Mat-vecs whose result is split into parts (slices, permutations) that are processed and stored
 // separately, as when a fused projection is split up afterwards. A backend may fuse each part's ops
 // into the mat-vec.
@@ -4611,6 +4677,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (const char * pattern : {"permute", "slices", "heads", "cpy", "multi_use", "inplace", "cpy_transposed", "concat_conv", "concat_rows"}) {
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_F16, n, pattern));
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_Q4_K, n, pattern));
+        }
+    }
+    // fusable ops after a norm or a copy
+    for (const char * anchor : {"rms_norm", "l2_norm", "cont", "cont_row"}) {
+        for (std::vector<std::string> ops : std::vector<std::vector<std::string>>{{"scale"}, {"mul", "add"}, {"scale", "tanh", "scale"},
+                                                                                {"mul_row", "mul_sigmoid"}, {"sigmoid_mul", "add"}, {"mul_silu_row"}}) {
+            test_cases.emplace_back(new test_op_epilogue(anchor, ops));
         }
     }
     for (const char * mode : {"scatter", "double_store", "empty_concat", "reshape_rms", "concat_rms", "inplace_branch",

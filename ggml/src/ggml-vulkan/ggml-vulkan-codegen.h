@@ -19,7 +19,8 @@
 // An anchor shader takes part by calling store_result(idx, value) for each element it computes
 // (see store_hook.glsl), and by declaring the array of element offsets at the end of its push
 // constants.
-// Anchors: mat-vecs (MUL_MAT, MUL_MAT_ID), RMS_NORM, UNARY, ROPE, ADD/SUB/MUL/DIV, SSM_CONV.
+// Anchors: mat-vecs (MUL_MAT, MUL_MAT_ID), RMS_NORM, L2_NORM, UNARY, ROPE, ADD/SUB/MUL/DIV,
+// SSM_CONV, and strided f32 copies (CPY, CONT, DUP).
 
 #include "ggml-vulkan-types.h"
 

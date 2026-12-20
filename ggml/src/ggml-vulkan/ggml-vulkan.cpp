@@ -7885,8 +7885,9 @@ vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const ggml_t
     // Choose "contiguous copy" shader if src/dst are contiguous
     bool contig = ggml_is_contiguous(src) && (!dst || ggml_is_contiguous(dst));
 
-    // Use optimized "transpose" shader if src dim1 is the innermost dimension.
-    bool transpose = dst && src->nb[1] == ggml_type_size(to) && ggml_are_same_shape(dst, src);
+    // Use optimized "transpose" shader if src dim1 is the innermost dimension. A dimension of size 1
+    // has no meaningful stride: a single row is a strided gather, which the plain copy does better.
+    bool transpose = dst && src->ne[1] > 1 && src->nb[1] == ggml_type_size(to) && ggml_are_same_shape(dst, src);
 
     if (transpose && src->type == to) {
         if (ggml_type_size(to) == 4) {
@@ -7897,7 +7898,7 @@ vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const ggml_t
     }
 
     // Same, for a 0<->2 swap: src dim2 is the innermost dimension.
-    bool transpose02 = dst && !contig && src->nb[2] == ggml_type_size(to) &&
+    bool transpose02 = dst && !contig && src->ne[2] > 1 && src->nb[2] == ggml_type_size(to) &&
                        ggml_is_contiguous(dst) && ggml_are_same_shape(dst, src);
 
     if (transpose02 && src->type == to) {

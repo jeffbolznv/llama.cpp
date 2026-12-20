@@ -8,6 +8,9 @@
 
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
+#define STORE_DEFAULT(idx, v) data_d[get_doffset() + (idx)] = D_TYPE(v)
+#include "store_hook.glsl"
+
 shared FLOAT_TYPE sum[BLOCK_SIZE];
 
 void main() {
@@ -38,6 +41,6 @@ void main() {
     const FLOAT_TYPE scale = 1.0f / max(sqrt(sum[0]), FLOAT_TYPE(p.param1));
 
     [[unroll]] for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
-        data_d[d_base + i0*p.nb10] = D_TYPE(scale * FLOAT_TYPE(data_a[a_base + i0*p.nb00]));
+        store_result(d_base - get_doffset() + i0*p.nb10, scale * FLOAT_TYPE(data_a[a_base + i0*p.nb00]));
     }
 }

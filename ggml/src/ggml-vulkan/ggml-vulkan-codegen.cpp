@@ -1378,6 +1378,7 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             }
             return { ggml_vk_use_mul_mat_vec_id(cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
         case GGML_OP_UNARY:
+        case GGML_OP_L2_NORM:
             return { f32 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
         case GGML_OP_ROPE:
             return { f32 ? sizeof(vk_op_rope_push_constants) : 0, 5 };
@@ -1385,6 +1386,16 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             return { f32 ? sizeof(vk_op_binary_push_constants) : 0, 4 };
         case GGML_OP_SSM_CONV:
             return { f32 ? sizeof(vk_op_ssm_conv_push_constants) : 0, 4 };
+        case GGML_OP_CPY:
+        case GGML_OP_CONT:
+        case GGML_OP_DUP: {
+            // Only the strided 32-bit copy (copy.comp) has the store hook.
+            if (!f32 || node->type != GGML_TYPE_F32) {
+                return { 0, 2 };
+            }
+            const bool ok = plan || ggml_vk_get_cpy_pipeline(ctx, node->src[0], node, node->type) == ctx->device->pipeline_cpy_32;
+            return { ok ? sizeof(vk_op_unary_push_constants) : 0, 2 };
+        }
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:

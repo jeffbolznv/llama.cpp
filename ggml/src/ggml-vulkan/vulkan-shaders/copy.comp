@@ -5,6 +5,12 @@
 #include "types.glsl"
 #include "generic_unary_head.glsl"
 
+// The store hook for generated epilogues (see store_hook.glsl). Only the 32-bit copy (cpy_32)
+// takes one, for f32 values, which it moves as raw bits.
+#ifdef EPILOGUE
+#include "store_hook.glsl"
+#endif
+
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
@@ -14,7 +20,9 @@ void main() {
         return;
     }
 
-#if defined(DATA_A_F8_E4M3)
+#if defined(EPILOGUE)
+    store_result(idx, uintBitsToFloat(data_a[get_aoffset() + src0_idx(idx)]));
+#elif defined(DATA_A_F8_E4M3)
     data_d[get_doffset() + dst_idx(idx)] = D_TYPE(e4m3_to_fp32(data_a[get_aoffset() + src0_idx(idx)]));
 #elif defined(DATA_A_BF16)
     data_d[get_doffset() + dst_idx(idx)] = D_TYPE(bf16_to_fp32(uint32_t(data_a[get_aoffset() + src0_idx(idx)])));

@@ -675,6 +675,35 @@ static void test_reallocation() {
     }
 }
 
+// A graph with the same number of nodes reuses the allocation of the previous graph. An ADD that reused the memory of
+// its src1 in place must not keep doing so when src1 is broadcast, since it would overwrite src1 while it reads it.
+static void test_reallocation_inplace_broadcast() {
+    dummy_backend    backend = dummy_backend_init(64, /*align*/ 4);
+    ggml_gallocr_ptr galloc  = ggml_gallocr_ptr(ggml_gallocr_new(&backend.buffer_type));
+    for (int64_t n_src1 : { 4, 1 }) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * x[6];
+        x[0] = make_input_1d(ctx, 4);
+        x[1] = make_input_1d(ctx, n_src1);
+        x[2] = ggml_cont(ctx, x[0]);       // read twice, so the first add can't reuse it
+        x[3] = ggml_cont(ctx, x[1]);
+        x[4] = ggml_add(ctx, x[2], x[3]);  // reuses x3 when it has the same shape
+        x[5] = ggml_add(ctx, x[4], x[2]);
+        assign_names(ctx);
+        ggml_set_output(x[5]);
+        ggml_build_forward_expand(graph, x[5]);
+
+        bool result = ggml_gallocr_alloc_graph(galloc.get(), graph);
+        GGML_ASSERT(result);
+        check_all_allocated(graph);
+        if (n_src1 == 4) {
+            GGML_ASSERT(x[4]->data == x[3]->data);
+        } else {
+            GGML_ASSERT(!memory_overlap(x[4], x[3]));
+        }
+    }
+}
+
 static void test_backend_graph_optimize(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(graph->n_nodes == 3);
     params->add_alloc_dep(params->user_data, graph->nodes[0], graph->nodes[2]);
@@ -1449,6 +1478,7 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_reallocation_inplace_broadcast", test_reallocation_inplace_broadcast);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);

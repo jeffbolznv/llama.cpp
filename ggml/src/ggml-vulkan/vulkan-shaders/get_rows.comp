@@ -5,6 +5,11 @@
 
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
+// The store hook for generated epilogues (see store_hook.glsl). Only the f32 -> f32 variant takes one.
+#ifdef EPILOGUE
+#include "store_hook.glsl"
+#endif
+
 void main() {
     const uint i00 = gl_GlobalInvocationID.x;
 
@@ -32,7 +37,10 @@ void main() {
 #else
             TEMP_TYPE v = TEMP_TYPE(data_a[a_offset + i00]);
 #endif
-#ifndef OPTIMIZATION_ERROR_WORKAROUND
+#if defined(EPILOGUE)
+            // the flat index in dst, whose shape is [ne00, ne10, ne11, ne12]
+            store_result(i00 + p.ne00 * (i10 + p.ne10 * (i11 + p.ne11 * i12)), float(v));
+#elif !defined(OPTIMIZATION_ERROR_WORKAROUND)
             data_d[d_offset + i00] = D_TYPE(v);
 #else
             data_d[d_offset + i00] = D_TYPE(v);

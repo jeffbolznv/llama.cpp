@@ -3491,8 +3491,8 @@ struct test_mul_mat_epilogue : public test_case {
 };
 
 // An op other than a mat-mul, followed by elementwise ops a backend may fuse into it. The anchor is
-// rms_norm or l2_norm (of the rows), cont (of a permutation), or cont_row (of one strided column, as
-// a row). Each entry of ops is scale, tanh, mul or add with a new operand, or mul_row with a new
+// rms_norm or l2_norm (of the rows), scale (with a bias), get_rows, cont (of a permutation),
+// cont_contig (of a contiguous tensor), or cont_row (of one strided column, as a row). Each entry of ops is scale, tanh, mul or add with a new operand, or mul_row with a new
 // row. mul_sigmoid and mul_silu_row multiply by an activation of a new operand that the graph
 // computes after the anchor, like the output gate of a gated norm. sigmoid_mul does too, but there
 // the graph computes the activation before the anchor.
@@ -3524,8 +3524,33 @@ struct test_op_epilogue : public test_case {
             x = ggml_rms_norm(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 12, 3), 1e-6f);
         } else if (anchor == "l2_norm") {
             x = ggml_l2_norm(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 12, 3), 1e-6f);
+        } else if (anchor == "scale") {
+            x = ggml_scale_bias(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 12, 3), 0.25f, 1.0f);
+        } else if (anchor == "get_rows") {
+            // rows of a [64, 20, 3] tensor, 12 per batch
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 12, 3);
+            ggml_set_name(ids, "ids");
+            x = ggml_get_rows(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 20, 3), ids);
+        } else if (anchor == "get_rows_2d") {
+            // 12 rows of a [64, 20] tensor
+            ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 12);
+            ggml_set_name(ids, "ids");
+            x = ggml_get_rows(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 20), ids);
+        } else if (anchor == "cont_contig") {
+            x = ggml_cont(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 12, 3));
         } else if (anchor == "cont") {
             x = ggml_cont(ctx, ggml_permute(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 12, 3), 0, 2, 1, 3));
+        } else if (anchor == "cont_transpose") {
+            // a 0<->1 transpose, which uses a transpose shader
+            x = ggml_cont(ctx, ggml_transpose(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 12, 64, 3)));
+        } else if (anchor == "cont_transpose02") {
+            // a 0<->2 transpose, which uses a transpose shader
+            x = ggml_cont(ctx, ggml_permute(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, 12, 64), 2, 1, 0, 3));
+        } else if (anchor == "cont_msg") {
+            // one of 3 interleaved rows of 64 values for 12 tokens, like a message of Inkling 2
+            ggml_tensor * m = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, 64, 12);
+            x = ggml_cont(ctx, ggml_view_3d(ctx, m, 1, 64, 12, m->nb[1], m->nb[2], m->nb[0]));
+            x = ggml_reshape_2d(ctx, x, 64, 12);
         } else {
             // column 1 of [4, 96], like a tap window of a short convolution
             ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 96);
@@ -3545,6 +3570,29 @@ struct test_op_epilogue : public test_case {
                 ggml_tensor * o = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
                 ggml_set_name(o, "operand");
                 x = op == "mul_sigmoid" ? ggml_mul(ctx, x, ggml_sigmoid(ctx, o)) : ggml_mul(ctx, ggml_sigmoid(ctx, o), x);
+            } else if (op == "set_rows") {
+                // the rows go to rows of a cache with 20 rows, like a state snapshot
+                ggml_tensor * cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, x->ne[0], 20, x->ne[2]);
+                ggml_tensor * rows  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, x->ne[1], x->ne[2]);
+                ggml_set_name(cache, "cache");
+                ggml_set_name(rows, "set_ids");
+                x = ggml_set_rows(ctx, cache, x, rows);
+            } else if (op == "reshape_concat") {
+                // pairs of rows put in front of other values
+                x = ggml_reshape_3d(ctx, x, 2 * x->ne[0], x->ne[1] / 2, x->ne[2]);
+                ggml_tensor * o = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, x->ne[1], x->ne[2]);
+                ggml_set_name(o, "operand");
+                x = ggml_concat(ctx, x, o, 0);
+            } else if (op == "concat_first" || op == "concat_second") {
+                // each row next to another row along dim 1, like the control gate of Inkling 2
+                x = ggml_reshape_3d(ctx, x, x->ne[0], 1, ggml_nelements(x) / x->ne[0]);
+                ggml_tensor * o = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, x->ne[0], 1, x->ne[2]);
+                ggml_set_name(o, "operand");
+                x = op == "concat_first" ? ggml_concat(ctx, x, o, 1) : ggml_concat(ctx, o, x, 1);
+            } else if (op == "permute_cont") {
+                // groups of 4 rows, transposed
+                x = ggml_reshape_3d(ctx, x, x->ne[0], 4, ggml_nelements(x) / (4 * x->ne[0]));
+                x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));
             } else {
                 ggml_tensor * o = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
                 ggml_set_name(o, "operand");
@@ -3553,6 +3601,22 @@ struct test_op_epilogue : public test_case {
         }
         ggml_set_name(x, "out");
         return x;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                // Row ids for get_rows, in range and with repeats. Any 20 in a row are distinct, so
+                // set_rows, which takes 12 per batch, writes each row once.
+                std::vector<int32_t> ids(ggml_nelements(t));
+                for (size_t i = 0; i < ids.size(); i++) {
+                    ids[i] = (int32_t) ((i * 7 + 3) % 20);
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ids.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
     }
 };
 
@@ -4679,12 +4743,24 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_Q4_K, n, pattern));
         }
     }
-    // fusable ops after a norm or a copy
-    for (const char * anchor : {"rms_norm", "l2_norm", "cont", "cont_row"}) {
+    // fusable ops after a norm, a scale or a copy
+    for (const char * anchor : {"rms_norm", "l2_norm", "scale", "get_rows", "cont", "cont_contig", "cont_transpose", "cont_transpose02", "cont_row"}) {
         for (std::vector<std::string> ops : std::vector<std::vector<std::string>>{{"scale"}, {"mul", "add"}, {"scale", "tanh", "scale"},
                                                                                 {"mul_row", "mul_sigmoid"}, {"sigmoid_mul", "add"}, {"mul_silu_row"}}) {
             test_cases.emplace_back(new test_op_epilogue(anchor, ops));
         }
+    }
+    // stores of gathered rows, like the state copies of deepseek4, the routing summary of metis16 and the
+    // grouped rows of deepseek41
+    test_cases.emplace_back(new test_op_epilogue("get_rows_2d", {"set_rows"}));
+    test_cases.emplace_back(new test_op_epilogue("get_rows", {"set_rows"}));
+    test_cases.emplace_back(new test_op_epilogue("get_rows", {"reshape_concat"}));
+    test_cases.emplace_back(new test_op_epilogue("get_rows_2d", {"permute_cont"}));
+    test_cases.emplace_back(new test_op_epilogue("get_rows", {"permute_cont"}));
+    // copies placed next to other rows, like the control gate of Inkling 2
+    for (const char * anchor : {"cont_msg", "cont", "cont_contig", "get_rows"}) {
+        test_cases.emplace_back(new test_op_epilogue(anchor, {"concat_first"}));
+        test_cases.emplace_back(new test_op_epilogue(anchor, {"concat_second"}));
     }
     for (const char * mode : {"scatter", "double_store", "empty_concat", "reshape_rms", "concat_rms", "inplace_branch",
                               "inplace_reader", "empty_view_concat", "matvec_cpy_misaligned", "matvec_id_cpy_misaligned",

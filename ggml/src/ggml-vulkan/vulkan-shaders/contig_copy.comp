@@ -11,6 +11,12 @@ const uint num_threads = 128;
 
 layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
 
+// The store hook for generated epilogues (see store_hook.glsl). Only the 32-bit copy takes one,
+// for f32 values, which it moves as raw bits.
+#ifdef EPILOGUE
+#include "store_hook.glsl"
+#endif
+
 void main() {
     uint idx = get_idx();
 
@@ -21,7 +27,9 @@ void main() {
     if (idx + (num_iter-1)*num_threads < p.ne) {
         [[unroll]] for (uint i = 0; i < num_iter; ++i) {
 
-#if defined(DATA_A_F8_E4M3)
+#if defined(EPILOGUE)
+            store_result(idx, uintBitsToFloat(data_a[get_aoffset() + idx]));
+#elif defined(DATA_A_F8_E4M3)
             data_d[get_doffset() + idx] = D_TYPE(e4m3_to_fp32(data_a[get_aoffset() + idx]));
 #elif defined(DATA_A_BF16)
             data_d[get_doffset() + idx] = D_TYPE(bf16_to_fp32(uint32_t(data_a[get_aoffset() + idx])));
@@ -41,7 +49,9 @@ void main() {
                 continue;
             }
 
-#if defined(DATA_A_F8_E4M3)
+#if defined(EPILOGUE)
+            store_result(idx, uintBitsToFloat(data_a[get_aoffset() + idx]));
+#elif defined(DATA_A_F8_E4M3)
             data_d[get_doffset() + idx] = D_TYPE(e4m3_to_fp32(data_a[get_aoffset() + idx]));
 #elif defined(DATA_A_BF16)
             data_d[get_doffset() + idx] = D_TYPE(bf16_to_fp32(uint32_t(data_a[get_aoffset() + idx])));

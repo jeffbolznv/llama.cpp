@@ -1358,7 +1358,8 @@ struct vk_epilogue_anchor_info {
 };
 static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool plan = false) {
     const ggml_tensor * node = cgraph->nodes[i];
-    const bool f32 = node->src[0] && node->src[0]->type == GGML_TYPE_F32;
+    // Except for the mat-vecs and the binary ops, an anchor reads and writes f32.
+    const bool f32 = node->src[0] && node->src[0]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32;
     // A weight scale that the mat-vec doesn't fold is applied after the epilogue, which is too late.
     auto const scale_folded = [](const ggml_tensor * scale) { return !scale || ggml_vk_mat_vec_folds_weight_scale(scale); };
     // When planning, only src0's type is checked, because the mat-vec path depends on the shapes.
@@ -1378,24 +1379,20 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             }
             return { ggml_vk_use_mul_mat_vec_id(cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
         case GGML_OP_UNARY:
+        case GGML_OP_SCALE:
         case GGML_OP_L2_NORM:
+        case GGML_OP_CPY:
+        case GGML_OP_CONT:
+        case GGML_OP_DUP:
             return { f32 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
+        case GGML_OP_GET_ROWS:
+            return { f32 ? sizeof(vk_op_binary_push_constants) : 0, 3 };
         case GGML_OP_ROPE:
             return { f32 ? sizeof(vk_op_rope_push_constants) : 0, 5 };
         case GGML_OP_RMS_NORM:
             return { f32 ? sizeof(vk_op_binary_push_constants) : 0, 4 };
         case GGML_OP_SSM_CONV:
             return { f32 ? sizeof(vk_op_ssm_conv_push_constants) : 0, 4 };
-        case GGML_OP_CPY:
-        case GGML_OP_CONT:
-        case GGML_OP_DUP: {
-            // Only the strided 32-bit copy (copy.comp) has the store hook.
-            if (!f32 || node->type != GGML_TYPE_F32) {
-                return { 0, 2 };
-            }
-            const bool ok = plan || ggml_vk_get_cpy_pipeline(ctx, node->src[0], node, node->type) == ctx->device->pipeline_cpy_32;
-            return { ok ? sizeof(vk_op_unary_push_constants) : 0, 2 };
-        }
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
@@ -1475,6 +1472,7 @@ static bool ggml_vk_epilogue_overlaps_ok(const ggml_tensor * anchor, vk_epilogue
     auto anchor_reads_elementwise = [&](int s) {
         switch (anchor->op) {
             case GGML_OP_UNARY:
+            case GGML_OP_SCALE:
             case GGML_OP_RMS_NORM:
             case GGML_OP_ROPE:
                 return s == 0;

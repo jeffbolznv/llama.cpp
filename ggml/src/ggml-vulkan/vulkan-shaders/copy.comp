@@ -5,8 +5,8 @@
 #include "types.glsl"
 #include "generic_unary_head.glsl"
 
-// The store hook for generated epilogues (see store_hook.glsl). Only the 32-bit copy (cpy_32)
-// takes one, for f32 values, which it moves as raw bits.
+// The store hook for generated epilogues (see store_hook.glsl). Only the 32-bit copy takes one,
+// for f32 values, which it moves as raw bits.
 #ifdef EPILOGUE
 #include "store_hook.glsl"
 #endif

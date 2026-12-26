@@ -15545,6 +15545,8 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     }
 }
 
+static constexpr uint32_t topk_preferred_pipeline = num_topk_pipelines - 3;
+
 void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, uint32_t k) {
     uint32_t ncols = src0->ne[0];
     uint32_t nrows = ggml_nrows(src0);
@@ -15597,7 +15599,7 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
         // Prefer going as small as num_topk_pipelines - 3 for perf reasons.
         // But if K is larger, then we need a larger workgroup
         uint32_t max_pipeline = num_topk_pipelines - 1;
-        uint32_t preferred_pipeline = std::max(num_topk_pipelines - 3, (uint32_t)log2f(float(k)) + 2);
+        uint32_t preferred_pipeline = std::max(topk_preferred_pipeline, (uint32_t)log2f(float(k)) + 2);
         max_pipeline = std::min(preferred_pipeline, max_pipeline);
         uint32_t min_pipeline = (uint32_t)log2f(float(k)) + 1;
         // require full subgroup
@@ -15892,7 +15894,10 @@ void ggml_vk_cross_entropy_loss_back(ggml_backend_vk_context * ctx, vk_context& 
 static bool ggml_vk_argmax_use_topk(const ggml_backend_vk_context * ctx, const ggml_tensor * src0) {
     const vk_device & device = ctx->device;
     const uint32_t k1_pipeline = std::max(1u, device->subgroup_size_log2);
-    return ggml_nrows(src0) <= std::max(16u, device->shader_core_count) &&
+    // A wide row needs one X workgroup per block in the first tournament pass.
+    const uint32_t block_size = 1u << std::min(topk_preferred_pipeline, device->max_workgroup_size_log2);
+    return uint64_t(src0->ne[0]) <= uint64_t(block_size) * device->properties.limits.maxComputeWorkGroupCount[0] &&
+           ggml_nrows(src0) <= std::max(16u, device->shader_core_count) &&
            device->pipeline_topk_f32[k1_pipeline] != nullptr && get_misalign_bytes(ctx, src0) == 0;
 }
 

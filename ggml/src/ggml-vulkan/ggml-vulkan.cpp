@@ -6660,7 +6660,8 @@ vk_device ggml_vk_get_device(size_t idx) {
 
             device->async_use_transfer_queue = prefers_transfer_queue || (getenv("GGML_VK_ASYNC_USE_TRANSFER_QUEUE") != nullptr);
             // On NVIDIA, copies to host memory reach higher speeds on the transfer queue
-            device->async_read_transfer_queue = device->vendor_id == VK_VENDOR_ID_NVIDIA && !device->uma;
+            device->async_read_transfer_queue = device->vendor_id == VK_VENDOR_ID_NVIDIA && !device->uma &&
+                                                getenv("GGML_VK_DISABLE_ASYNC_READ_TRANSFER_QUEUE") == nullptr;
         } else {
             device->transfer_queue = ggml_vk_create_aliased_queue(device, device->compute_queue);
 
